@@ -119,7 +119,13 @@ export class Calculator {
         if (recipe.Sour) {
             add += (effect.basicPriceUseSour);
         }
-
+        const tags = recipe.tags;
+        if (tags) {
+            add += (effect.basicPriceUseCreation || 0) * tags[0]
+                + (effect.basicPriceUseMeat || 0) * tags[1]
+                + (effect.basicPriceUseVegetable || 0) * tags[2]
+                + (effect.basicPriceUseFish || 0) * tags[3];
+        }
 
         return add;
     }

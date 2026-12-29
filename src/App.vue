@@ -14,7 +14,7 @@
         <TabPanel class="tab-panel">
         <div class="panel-card form-card">
           <div class="form-row">
-            <label class="form-label">计算档位</label>
+            <label class="form-label">计算引擎</label>
             <select v-model="calPreset" class="control" @change="applyCalPreset(calPreset)">
               <option v-for="item in presetOptions" :key="item.value" :value="item.value">
                 {{ item.label }}
@@ -22,11 +22,35 @@
             </select>
           </div>
 
-          <div v-if="!simpleCal" class="form-row">
-            <label class="form-label">使用厨具(3星)</label>
-            <label class="switch" aria-label="使用厨具(3星)">
-              <input v-model="calConfig.useEquip" type="checkbox" class="switch-input" />
-              <span class="switch-track"></span>
+          <div class="form-row">
+            <label class="form-label">数据范围</label>
+            <select v-model="dataScope" class="control" @change="onDataScopeChange">
+              <option v-for="item in dataScopeOptions" :key="item.value" :value="item.value">
+                {{ item.label }}
+              </option>
+            </select>
+          </div>
+
+          <div class="form-row toggles-row">
+            <label class="toggle-chip">
+              <input v-model="calConfig.enableFullAuras" type="checkbox" :disabled="calConfig.useLegacyEngine" />
+              <span>全跨厨师光环/减耗</span>
+            </label>
+            <label class="toggle-chip">
+              <input v-model="calConfig.enableEquip" type="checkbox" :disabled="calConfig.useLegacyEngine" @change="calConfig.useEquip = calConfig.enableEquip" />
+              <span>3星厨具</span>
+            </label>
+            <label class="toggle-chip">
+              <input v-model="calConfig.enableDiskAmber" type="checkbox" :disabled="calConfig.useLegacyEngine" />
+              <span>满级突破心法盘+附魔三件套</span>
+            </label>
+            <label class="toggle-chip">
+              <input v-model="calConfig.enableCondiment" type="checkbox" :disabled="calConfig.useLegacyEngine" />
+              <span>3星调料</span>
+            </label>
+            <label v-if="calConfig.enableCondiment && !calConfig.useLegacyEngine" class="toggle-chip">
+              <input v-model="calConfig.uniqueCondiment" type="checkbox" />
+              <span>9菜调料不重复(KM)</span>
             </label>
           </div>
 
@@ -37,8 +61,8 @@
             </select>
           </div>
 
-          <div v-if="!simpleCal" class="form-row">
-            <label class="form-label">候选菜谱数量(根据奖励倍数排序)</label>
+          <div v-if="calConfig.useLegacyEngine && !simpleCal" class="form-row">
+            <label class="form-label">候选菜谱数量(旧版参数)</label>
             <input
               v-model.number="calConfig.recipeLimit"
               class="control"
@@ -49,8 +73,8 @@
             />
           </div>
 
-          <div v-if="!simpleCal" class="form-row">
-            <label class="form-label">低分过滤比例(无厨师最大9个菜谱为基准)</label>
+          <div v-if="calConfig.useLegacyEngine && !simpleCal" class="form-row">
+            <label class="form-label">低分过滤比例(旧版参数)</label>
             <input
               v-model.number="calConfig.filterScoreRate"
               class="control"
@@ -82,7 +106,14 @@
         <div v-if="topScore !== null" class="top-score-card">
           <div class="top-score-meta">
             <span class="top-score-label">当前最高分</span>
-            <span class="top-score-tip">基于当前规则与筛选参数</span>
+            <span class="top-score-tip">
+              <template v-if="resultMeta">
+                用时 {{ resultMeta.elapsedMs }}ms
+                <template v-if="resultMeta.diskGain"> · 心法盘/遗玉 +{{ resultMeta.diskGain }}</template>
+                <template v-if="resultMeta.condimentGain"> · 调料 +{{ resultMeta.condimentGain }}</template>
+              </template>
+              <template v-else>基于当前规则与筛选参数</template>
+            </span>
           </div>
           <span class="top-score-value">{{ topScore }}</span>
         </div>
@@ -98,17 +129,34 @@
             :key="`${topChef.chef}-${index}`"
             class="chef-card"
           >
-            <div class="chef-rank">#{{ index + 1 }}</div>
+            <div class="chef-top-bar">
+              <div class="chef-rank">#{{ index + 1 }}</div>
+              <div v-if="topChef.auraDesc && topChef.auraDesc.length" class="chef-aura-tag">
+                光环: {{ topChef.auraDesc.join('；') }}
+              </div>
+            </div>
             <div class="chef-head">
               <div class="chef-name">{{ topChef.chef }}</div>
-              <div class="chef-equip">{{ topChef.equip || '未佩戴厨具' }}</div>
+              <div class="chef-equip">厨具：{{ topChef.equip || '未佩戴' }}</div>
+            </div>
+            <div v-if="topChef.disk" class="chef-disk-box">
+              <div class="disk-header">
+                <span>心法盘 Lv.{{ topChef.disk.level }}<template v-if="topChef.disk.effLevel > topChef.disk.level">(强化→Lv.{{ topChef.disk.effLevel }})</template></span>
+                <span class="disk-suit-badge">{{ topChef.disk.suit }} 3件套</span>
+              </div>
+              <div class="disk-slots">
+                <span v-for="(amb, aIdx) in topChef.disk.ambers" :key="aIdx" class="disk-slot-pill">
+                  {{ topChef.disk.slotColors[aIdx] || '槽' }}:{{ amb }}
+                </span>
+              </div>
             </div>
             <div class="chef-columns">
               <div class="chef-column">
-                <div class="chef-column-title">菜谱</div>
+                <div class="chef-column-title">菜谱 / 调料</div>
                 <div class="chef-recipes">
-                  <div v-for="(recipe, recipeIndex) in topChef.recipes || []" :key="recipeIndex">
-                    {{ recipe.recipe }}
+                  <div v-for="(recipe, recipeIndex) in topChef.recipes || []" :key="recipeIndex" class="recipe-line">
+                    <span>{{ recipe.recipe }}</span>
+                    <span v-if="recipe.condiment" class="condiment-badge">{{ recipe.condiment }}</span>
                   </div>
                 </div>
               </div>
@@ -116,7 +164,7 @@
                 <div class="chef-column-title">份数 / 单价</div>
                 <div class="chef-values">
                   <div v-for="(recipe, recipeIndex) in topChef.recipes || []" :key="recipeIndex">
-                    {{ recipe.count }} {{ recipe.singlePrice }}
+                    x{{ recipe.count }} · {{ recipe.singlePrice }}
                   </div>
                 </div>
               </div>
@@ -154,17 +202,10 @@
 
         <TabPanel class="tab-panel desc-panel">
         <div class="panel-card">
-          <p>奖励倍数取自白采菊花</p>
-          <p>游戏数据取自图鉴网</p>
-          <p>只是为了能拿到高保</p>
-          <p>已考虑: 厨师修炼,菜谱专精,导入数据中厨师佩戴的厨具</p>
-          <p>调料,心法盘不参与计算。</p>
-          <p>
-            光环技能只适配了5星厨师
-            不支持的光环技能有[制作三种同技法][每制作一种神级料理]。其余光环技能可以作用于自身，但不提供在场效果。
-            兰飞鸿光环技能可以作用于刘昂星
-          </p>
-          <p>[厨师技能效果提升50%]还没实现</p>
+          <p>奖励倍数取自白采菊花，游戏数据取自图鉴网。</p>
+          <p>已升级至 V3 混合优化引擎（去重多目标束搜索 + 活跃三元组 + 280无序划分 + 非满份数精确分支定界 + 大邻域搜索 LNS）。</p>
+          <p>已支持：全跨厨师光环（Partial / Next）、食材减耗技能（解鲁/雷恩/泳舞鸥/绛/冬花）、Pareto 剪枝 3 星厨具、最顶级满级突破心法盘（真实红/绿/蓝颜色槽 + 第4万能槽 + 品级至上/全技法/强化玉 3 件套 + 席丰陨提上限）、42 种 3 星调料。</p>
+          <p>可切换“同原版空间”或“原版旧算法”直接同场对比分数与耗时。</p>
         </div>
         </TabPanel>
       </TabPanels>
@@ -204,30 +245,35 @@ export default {
     // http://localhost:4173/jisuanqi-zgf?useAll=true
     const urlParams = new URLSearchParams(window.location.search)
     const useAll = urlParams.get('useAll') === 'true'
+    const dataScopeOptions = [
+      { label: '个人真实存档（自有厨师与菜谱，按实际修炼/专精）', value: 'archive' },
+      { label: '自有厨师全修炼（限定已有厨师满修炼 + 全菜谱满专精）', value: 'owned_max' },
+      { label: '全图鉴理论极限（全官方厨师满修炼 + 全菜谱满专精，无需存档）', value: 'all_max' },
+    ]
+    const initialDataScope = useAll ? 'all_max' : 'archive'
 
     // 没有进度条机制，所以手机端计算简单一点
     const isMobile = this.isMobile()
 
     const presetOptions = [
-      { label: '稳健(更快)', value: 'stable' },
-      { label: '均衡(推荐)', value: 'balanced' },
-      { label: '激进(更高分概率)', value: 'aggressive' },
+      { label: '新版引擎（支持下方系统开关自由组合）', value: 'v3' },
+      { label: '原版旧引擎（保留对照）', value: 'legacy' },
     ]
     const presetConfigs = {
-      stable: {
-        deepLimit: [1, 5, 4, 3, 3, 3, 3, 4, 5, 6],
-        recipeLimit: isMobile ? 90 : 100,
-        filterScoreRate: 0.96,
-        ownChefTopK: 4,
-        baseOwnChefTopK: 3,
-        recipePerturbRuns: 2,
-        recipeCandidateExpandRate: 1.15,
-        recipeCandidateExpandMax: 30,
-        estimatedCandidateKeepRate: 1.05,
-        maxEstimatedCandidateExtra: 300,
-        useEquip: false,
+      v3: {
+        useLegacyEngine: false,
+        enableFullAuras: true,
+        enableEquip: true,
+        enableDiskAmber: true,
+        enableCondiment: true,
+        uniqueEquip: true,
+        uniqueCondiment: false,
+        beamWidth: isMobile ? 140 : 200,
+        maxGroupsKeep: isMobile ? 400 : 550,
+        lnsRounds: 4,
       },
-      balanced: {
+      legacy: {
+        useLegacyEngine: true,
         deepLimit: [1, 7, 6, 4, 3, 3, 3, 3, 5, 10],
         recipeLimit: 120,
         filterScoreRate: 0.92,
@@ -239,40 +285,32 @@ export default {
         estimatedCandidateKeepRate: 1.12,
         maxEstimatedCandidateExtra: 800,
         useEquip: false,
-      },
-      aggressive: {
-        deepLimit: [1, 8, 8, 6, 6, 4, 4, 4, 6, 11],
-        recipeLimit: 170,
-        filterScoreRate: 0.88,
-        ownChefTopK: 7,
-        baseOwnChefTopK: 3,
-        recipePerturbRuns: 6,
-        recipeCandidateExpandRate: 1.55,
-        recipeCandidateExpandMax: 100,
-        estimatedCandidateKeepRate: 1.2,
-        maxEstimatedCandidateExtra: 1400,
-        useEquip: true,
+        enableFullAuras: false,
+        enableEquip: false,
+        enableDiskAmber: false,
+        enableCondiment: false,
       },
     }
-    const defaultPreset = isMobile ? 'stable' : useAll ? 'aggressive' : 'balanced'
+    const defaultPreset = 'v3'
     const calConfig = new CalConfig([1, 7, 6, 4, 3, 3, 3, 3, 5, 10], 120, 5, 0.92, false, useAll)
     const applyPresetConfig = (config, presetKey) => {
-      const preset = presetConfigs[presetKey] || presetConfigs.balanced
-      config.deepLimit = preset.deepLimit.slice()
-      config.recipeLimit = preset.recipeLimit
-      config.filterScoreRate = preset.filterScoreRate
-      config.ownChefTopK = preset.ownChefTopK
-      config.baseOwnChefTopK = preset.baseOwnChefTopK
-      config.enableDynamicTopK = true
-      config.recipePerturbRuns = preset.recipePerturbRuns
-      config.recipeCandidateExpandRate = preset.recipeCandidateExpandRate
-      config.recipeCandidateExpandMax = preset.recipeCandidateExpandMax
-      config.estimatedCandidateKeepRate = preset.estimatedCandidateKeepRate
-      config.maxEstimatedCandidateExtra = preset.maxEstimatedCandidateExtra
-      config.useEquip = isMobile ? false : preset.useEquip
+      const preset = presetConfigs[presetKey] || presetConfigs.v3
+      config.useLegacyEngine = !!preset.useLegacyEngine
+      config.enableFullAuras = !!preset.enableFullAuras
+      config.enableEquip = !!preset.enableEquip
+      config.useEquip = !!preset.enableEquip
+      config.enableDiskAmber = !!preset.enableDiskAmber
+      config.enableCondiment = !!preset.enableCondiment
+      config.uniqueEquip = preset.uniqueEquip !== false
+      config.uniqueCondiment = !!preset.uniqueCondiment
+      if (preset.beamWidth) config.beamWidth = preset.beamWidth
+      if (preset.maxGroupsKeep) config.maxGroupsKeep = preset.maxGroupsKeep
+      if (preset.lnsRounds) config.lnsRounds = preset.lnsRounds
+      if (preset.deepLimit) config.deepLimit = preset.deepLimit.slice()
+      if (preset.recipeLimit) config.recipeLimit = preset.recipeLimit
+      if (preset.filterScoreRate) config.filterScoreRate = preset.filterScoreRate
     }
     applyPresetConfig(calConfig, defaultPreset)
-    console.log(calConfig)
     return {
       tabs: [
         { key: 'calculator', label: '计算器' },
@@ -286,6 +324,8 @@ export default {
       calPreset: defaultPreset,
       presetOptions,
       presetConfigs,
+      dataScope: initialDataScope,
+      dataScopeOptions,
       calConfig,
       percentage: 0,
       showPercentage: false,
@@ -295,6 +335,7 @@ export default {
       curWeekRule: null,
       topChefs: [],
       topScore: null,
+      resultMeta: null,
     }
   },
   computed: {
@@ -321,30 +362,39 @@ export default {
         /(phone|pad|pod|iPhone|iPod|ios|iPad|Android|Mobile|BlackBerry|IEMobile|MQQBrowser|JUC|Fennec|wOSBrowser|BrowserNG|WebOS|Symbian|Windows Phone)/i,
       )
     },
+    onDataScopeChange() {
+      this.calConfig.useAll = this.dataScope === 'all_max'
+      // 切换到自有厨师全修炼 / 全图鉴理论极限时，若当前是旧版或未开全系统，自动保持/切换极限满配更顺手
+      // 数据范围与下方系统开关完全正交；若需算光环/厨具/心法盘/调料，保持新版引擎即可
+    },
     applyCalPreset(presetKey) {
-      const preset = this.presetConfigs[presetKey] || this.presetConfigs.balanced
-      if (!preset) {
-        return
-      }
-      this.calConfig.deepLimit = preset.deepLimit.slice()
-      this.calConfig.recipeLimit = preset.recipeLimit
-      this.calConfig.filterScoreRate = preset.filterScoreRate
-      this.calConfig.ownChefTopK = preset.ownChefTopK
-      this.calConfig.baseOwnChefTopK = preset.baseOwnChefTopK
-      this.calConfig.enableDynamicTopK = true
-      this.calConfig.recipePerturbRuns = preset.recipePerturbRuns
-      this.calConfig.recipeCandidateExpandRate = preset.recipeCandidateExpandRate
-      this.calConfig.recipeCandidateExpandMax = preset.recipeCandidateExpandMax
-      this.calConfig.estimatedCandidateKeepRate = preset.estimatedCandidateKeepRate
-      this.calConfig.maxEstimatedCandidateExtra = preset.maxEstimatedCandidateExtra
-      this.calConfig.useEquip = this.simpleCal ? false : preset.useEquip
+      const preset = this.presetConfigs[presetKey] || this.presetConfigs.v3
+      if (!preset) return
+      this.calConfig.useLegacyEngine = !!preset.useLegacyEngine
+      this.calConfig.enableFullAuras = !!preset.enableFullAuras
+      this.calConfig.enableEquip = !!preset.enableEquip
+      this.calConfig.useEquip = !!preset.enableEquip
+      this.calConfig.enableDiskAmber = !!preset.enableDiskAmber
+      this.calConfig.enableCondiment = !!preset.enableCondiment
+      this.calConfig.uniqueEquip = preset.uniqueEquip !== false
+      this.calConfig.uniqueCondiment = !!preset.uniqueCondiment
+      if (preset.beamWidth) this.calConfig.beamWidth = preset.beamWidth
+      if (preset.maxGroupsKeep) this.calConfig.maxGroupsKeep = preset.maxGroupsKeep
+      if (preset.lnsRounds) this.calConfig.lnsRounds = preset.lnsRounds
+      if (preset.deepLimit) this.calConfig.deepLimit = preset.deepLimit.slice()
+      if (preset.recipeLimit) this.calConfig.recipeLimit = preset.recipeLimit
+      if (preset.filterScoreRate) this.calConfig.filterScoreRate = preset.filterScoreRate
     },
     async calculator() {
       this.topChefs.length = 0
       this.topScore = null
+      this.resultMeta = null
       const { officialGameData, myGameData } = await this.loadData()
       if (myGameData == null || officialGameData == null) {
-        this.errorNotify('无法计算', '缺少数据，需要从官方导入个人数据', 'error')
+        const msg = this.dataScope === 'owned_max'
+          ? '「自有厨师全修炼」需要读取你的已有厨师列表，请先在【数据】页导入个人存档（校验码）'
+          : '缺少数据，请先在【数据】页导入个人存档，或切换数据范围为「全图鉴理论极限」'
+        this.errorNotify('无法计算', msg, 'error')
         return
       }
 
@@ -353,7 +403,6 @@ export default {
 
       let ruleStr = null
       try {
-        // 挑选本周规则，还是历史规则
         if (this.currentRule === -1) {
           ruleStr = toRaw(this.curWeekRule)
         } else {
@@ -368,7 +417,7 @@ export default {
       }
 
       const topResult = await Task.main(officialGameData, myGameData, ruleStr, this.calConfig)
-      if (topResult == null) {
+      if (topResult == null || !topResult[0]) {
         this.errorNotify('无法计算', '规则不符合预期', 'error')
         this.deleteRule(this.currentRule)
         return
@@ -376,6 +425,7 @@ export default {
 
       this.topChefs = topResult[0].chefs
       this.topScore = topResult[0].score
+      this.resultMeta = topResult[0].meta || null
     },
     errorNotify(title, message, type) {
       const id = this.nextNotificationId
@@ -409,9 +459,25 @@ export default {
     },
     async loadData() {
       let gameData = await this.getOfficeGameData()
-      let myGameData = localStorage.getItem('myGameData')
+      if (gameData == null) {
+        return {
+          officialGameData: null,
+          myGameData: null,
+        }
+      }
 
-      if (gameData == null || myGameData == null) {
+      if (this.dataScope === 'all_max' || this.calConfig.useAll) {
+        // 全图鉴模式：不依赖个人存档，全官方厨师满修炼 + 全菜谱满专精
+        this.calConfig.useAll = true
+        const syntheticMyData = {
+          chefs: gameData.chefs.map((c) => ({ id: c.chefId, got: '是', ult: '是' })),
+          recipes: gameData.recipes.map((r) => ({ id: r.recipeId, got: '是', ex: '是' })),
+        }
+        return parseData(gameData, syntheticMyData, this.calConfig)
+      }
+
+      let myGameData = localStorage.getItem('myGameData')
+      if (myGameData == null) {
         return {
           officialGameData: null,
           myGameData: null,
@@ -419,6 +485,17 @@ export default {
       }
 
       myGameData = JSON.parse(myGameData)
+      this.calConfig.useAll = false
+
+      if (this.dataScope === 'owned_max') {
+        // 自有厨师全修炼：仅保留存档中已拥有的厨师并全部设为满修炼 + 全官方菜谱满专精
+        const ownedChefsMax = (myGameData.chefs || [])
+          .filter((c) => c.got === '是')
+          .map((c) => ({ id: c.id, got: '是', ult: '是' }))
+        const allRecipesMax = gameData.recipes.map((r) => ({ id: r.recipeId, got: '是', ex: '是' }))
+        return parseData(gameData, { chefs: ownedChefsMax, recipes: allRecipesMax }, this.calConfig)
+      }
+
       return parseData(gameData, myGameData, this.calConfig)
     },
     async initRuleSelected() {
@@ -483,7 +560,7 @@ export default {
         try {
           const parsed = JSON.parse(gameData)
           // 如果本地缓存的旧数据中 chef 还在使用旧的 ultimateSkill 字段（或数据不全），自动升级为最新官方数据
-          if (!parsed.chefs || parsed.chefs.length < 800 || !parsed.chefs[0].ultimateSkillList) {
+          if (!parsed.chefs || parsed.chefs.length < 800 || !parsed.chefs[0].ultimateSkillList || !parsed.disks || !parsed.condiments) {
             console.log('[GameData] 检测到本地缓存为旧版官方数据，自动更新至最新数据...')
             gameData = await this.reloadGameData()
           }
@@ -867,6 +944,112 @@ export default {
 
 .chef-values {
   color: var(--color-text-muted);
+}
+
+.toggles-row {
+  gap: 8px;
+}
+
+.toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  font-size: 12px;
+  color: var(--color-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.toggle-chip input {
+  accent-color: var(--color-primary);
+}
+
+.toggle-chip-highlight {
+  background: #e9f7f2;
+  border-color: #9ed2c0;
+  color: #1c5f4d;
+  font-weight: 600;
+}
+
+.chef-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chef-aura-tag {
+  font-size: 11px;
+  color: #1f6b57;
+  background: #e7f6f0;
+  border: 1px solid #bfe3d5;
+  padding: 3px 8px;
+  border-radius: 6px;
+}
+
+.chef-disk-box {
+  background: #f4faf7;
+  border: 1px solid #cde4da;
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.disk-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: #255a4b;
+}
+
+.disk-suit-badge {
+  background: var(--color-primary);
+  color: #fff;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.disk-slots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.disk-slot-pill {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #fff;
+  border: 1px solid #d5e6de;
+  color: #36564a;
+}
+
+.recipe-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.condiment-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #fff4df;
+  border: 1px solid #f0d39a;
+  color: #8c5a08;
+  white-space: nowrap;
 }
 
 .tips-text {

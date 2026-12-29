@@ -186,6 +186,10 @@ export class SkillEffect {
         this.basicPriceUseSweet = 0;
         this.basicPriceUseSpicy = 0;
         this.basicPriceUseBitter = 0;
+        this.basicPriceUseMeat = 0;
+        this.basicPriceUseVegetable = 0;
+        this.basicPriceUseCreation = 0;
+        this.basicPriceUseFish = 0;
 
 
         //1,2,3,4,5星料理售价加成
@@ -193,6 +197,7 @@ export class SkillEffect {
 
         //1,2,3,4,5星料理基础售价加成  待实现
         this.baseRarity = [0, 0, 0, 0, 0, 0]
+        this.baseRarityAbs = [0, 0, 0, 0, 0, 0]
 
         // !!!大于等于!!!  某个份数生效
         this.excessCookbookNum = []
@@ -205,6 +210,8 @@ export class SkillEffect {
 
         //品质  !!!大于等于!!!  某个级别生效
         this.baseExcessRank = []
+        this.baseFewerCookbookNum = []
+        this.selfMaxEquipLimit = [0, 0, 0, 0, 0, 0]
     }
 
     /**
@@ -224,161 +231,92 @@ export class SkillEffect {
 
     //处理光环类技能，作用加到当前厨师身上
     partialEffect(effect, skill, chef) {
-
-        //会影响其他厨师的技能，直接将技能挂在到符合条件的厨师身上
-
-        // 比如兰飞鸿【制作料理基础售价+30%小当家系列厨师在场时对其也生效】， 所以对刘昴星来说，就是创建两个刘昴星，一个是正常的刘昴星，另一个刘昴星除了有自己的技能，还包含兰飞鸿的修炼技能
-        // 但是这种算最大分的时候要有额外校验，比如使用了兰飞鸿技能，最终的三个厨师里必须包含兰飞鸿
-        // 比如每制作一种神级料理场上厨师蒸售价+10%
-
-        //Partial 会影响其他厨师的技能，比如场上厨师制作炒料理基础售价+35% 每制作一种神级料理场上厨师蒸售价+10%
-
-        /*switch ((effect.conditionType)) {
-
-            case "ChefTag":
-                if (this.chefTagMatchSelf(effect,chef)){
-                    //具体逻辑
-
-                }
-                break;
-            case "CookbookRarity":
-                //console.log("CookbookRarity",effect)
-                break;
-            case "Rank":
-                console.log("Rank",effect)
-                break;
-            case "SameSkill":
-
-                break;
-            case "PerRank":
-
-                break;
-
-            default:
-                //无条件
-                //console.log("无条件",effect)
-                break;
-        }*/
-
-
-        if (['SameSkill', 'PerRank'].indexOf(effect.conditionType) !== -1) {
-            //console.log('暂时实现不了的effect', skill, effect, chef)
-            return
+        if (["SameSkill", "PerRank", "PerSkill"].indexOf(effect.conditionType) !== -1) {
+            return;
         }
-
-        switch ((effect.type)) {
-            case "Bake":
-                this.bake += effect.value;
-                break;
-            case "Steam":
-                this.steam += effect.value;
-                break;
-            case "Boil":
-                this.boil += effect.value;
-                break;
-            case "Fry":
-                this.fry += effect.value;
-                break;
-            case "Knife":
-                this.knife += effect.value;
-                break;
-            case "Stirfry":
-                this.stirfry += effect.value;
-                break;
-
-            case "UseSteam":
-                this.chefTagMatchSelfPercent(effect, chef, 'useSteam');
-
-                // console.log('effect的type没有完成,需要处理', skill, effect)
-                break
-
+        const pctVal = effect.value / 100;
+        const isPct = effect.cal === "Percent";
+        switch (effect.type) {
+            case "Bake": if (effect.conditionType !== "ChefTag" || this.chefTagMatchSelf(effect, chef)) { if (isPct) this.bakePercent += pctVal; else this.bake += effect.value; } break;
+            case "Steam": if (effect.conditionType !== "ChefTag" || this.chefTagMatchSelf(effect, chef)) { if (isPct) this.steamPercent += pctVal; else this.steam += effect.value; } break;
+            case "Boil": if (effect.conditionType !== "ChefTag" || this.chefTagMatchSelf(effect, chef)) { if (isPct) this.boilPercent += pctVal; else this.boil += effect.value; } break;
+            case "Fry": if (effect.conditionType !== "ChefTag" || this.chefTagMatchSelf(effect, chef)) { if (isPct) this.fryPercent += pctVal; else this.fry += effect.value; } break;
+            case "Knife": if (effect.conditionType !== "ChefTag" || this.chefTagMatchSelf(effect, chef)) { if (isPct) this.knifePercent += pctVal; else this.knife += effect.value; } break;
+            case "Stirfry": if (effect.conditionType !== "ChefTag" || this.chefTagMatchSelf(effect, chef)) { if (isPct) this.stirfryPercent += pctVal; else this.stirfry += effect.value; } break;
+            case "UseBake": this.chefTagMatchSelfPercent(effect, chef, "usebake"); break;
+            case "UseBoil": this.chefTagMatchSelfPercent(effect, chef, "useboil"); break;
+            case "UseStirfry": this.chefTagMatchSelfPercent(effect, chef, "usestirfry"); break;
+            case "UseKnife": this.chefTagMatchSelfPercent(effect, chef, "useknife"); break;
+            case "UseFry": this.chefTagMatchSelfPercent(effect, chef, "usefry"); break;
+            case "UseSteam": this.chefTagMatchSelfPercent(effect, chef, "usesteam"); break;
+            case "UseTasty": this.chefTagMatchSelfPercent(effect, chef, "useTasty"); break;
+            case "UseSalty": this.chefTagMatchSelfPercent(effect, chef, "useSalty"); break;
+            case "UseSpicy": this.chefTagMatchSelfPercent(effect, chef, "useSpicy"); break;
+            case "UseSweet": this.chefTagMatchSelfPercent(effect, chef, "useSweet"); break;
+            case "UseBitter": this.chefTagMatchSelfPercent(effect, chef, "useBitter"); break;
+            case "UseSour": this.chefTagMatchSelfPercent(effect, chef, "useSour"); break;
             case "BasicPrice":
-                //console.log('effect的type没有被考虑到,需要处理', skill, effect)
-                //todo  这里是针对兰飞鸿的，为了使小当家系列可以分数更准确
-
-                if (effect.conditionType === 'SameSkill') {
-                    //制作三种同技法料理 忽略
-
-                } else if (effect.conditionType === 'CookbookRarity') {
-                    //console.log(skill)
-                    //星级基础售价加成
-                    let conditionValueList = effect.conditionValueList;
-                    for (let i = 0; i < conditionValueList.length; i++) {
-                        if (effect.cal === 'Percent') {
-                            this.baseRarity[conditionValueList[i]] += effect.value / 100
-                        } else {
-                            this.basePriceAbs += effect.value;
-                        }
+                if (effect.conditionType === "CookbookRarity") {
+                    const list = effect.conditionValueList || [];
+                    for (let i = 0; i < list.length; i++) {
+                        if (isPct) this.baseRarity[list[i]] += pctVal;
+                        else this.baseRarityAbs[list[i]] += effect.value;
                     }
-                } else if (effect.conditionType === 'Rank') {
-                    //制作的品质大于等于某个级别时，增加售价  1可 2优 3特 4神 5传
-                    this.baseExcessRank.push([effect.conditionValue, effect.value / 100])
-
-                } else if (effect.conditionType === 'ChefTag') {
+                } else if (effect.conditionType === "Rank") {
+                    this.baseExcessRank.push([effect.conditionValue, pctVal]);
+                } else if (effect.conditionType === "ChefTag") {
                     if (this.chefTagMatchSelf(effect, chef)) {
-                        if (effect.cal === 'Percent') {
-                            this.basePrice += effect.value / 100;
-                        }
+                        if (isPct) this.basePrice += pctVal; else this.basePriceAbs += effect.value;
                     }
-                } else {
-                    console.log('effect的type没有被考虑到,需要处理', skill, effect)
+                } else if (effect.conditionType == null) {
+                    if (isPct) this.basePrice += pctVal; else this.basePriceAbs += effect.value;
                 }
-
                 break;
-            case 'CookbookPrice':
-                if (effect.cal === 'Percent') {
-                    if (effect.conditionType === 'CookbookRarity') {
-                        //星级售价加成
-                        let conditionValueList = effect.conditionValueList;
-                        for (let i = 0; i < conditionValueList.length; i++) {
-                            this.rarity[conditionValueList[i]] += effect.value / 100
+            case "CookbookPrice":
+                if (isPct) {
+                    if (effect.conditionType === "CookbookRarity") {
+                        const list = effect.conditionValueList || [];
+                        for (let i = 0; i < list.length; i++) this.rarity[list[i]] += pctVal;
+                    } else if (effect.conditionType === "ExcessCookbookNum") {
+                        this.excessCookbookNum.push([effect.conditionValue, pctVal]);
+                    } else if (effect.conditionType === "FewerCookbookNum") {
+                        this.fewerCookbookNum.push([effect.conditionValue, pctVal]);
+                    } else if (effect.conditionType === "Rank") {
+                        this.excessRank.push([effect.conditionValue, pctVal]);
+                    } else if (effect.conditionType === "ChefTag") {
+                        if (this.chefTagMatchSelf(effect, chef)) {
+                            for (let r = 1; r <= 5; r++) this.rarity[r] += pctVal;
                         }
-                    } else if (effect.conditionType === 'ExcessCookbookNum') {
-                        //大于等于多少份才技能生效
-                        this.excessCookbookNum.push([effect.conditionValue, effect.value / 100])
-                    } else if (effect.conditionType === 'FewerCookbookNum') {
-                        //小于等于多少份生效
-                        this.fewerCookbookNum.push([effect.conditionValue, effect.value / 100])
-                    } else if (effect.conditionType === 'Rank') {
-                        //制作的品质大于等于某个级别时，增加售价  1可 2优 3特 4神 5传
-                        this.excessRank.push([effect.conditionValue, effect.value / 100])
-                    } else if (effect.conditionType == null){
-                        //场上所有厨师售价+30%  小皇帝
-                    } else {
-                        console.log('出现了没考虑到的参数')
-                        console.log(skill, effect)
+                    } else if (effect.conditionType == null) {
+                        for (let r = 1; r <= 5; r++) this.rarity[r] += pctVal;
                     }
-                } else {
-                    console.log('出现了没考虑到的参数')
-                    console.log(skill, effect)
                 }
-                break
-            case "BasicPriceUseKnife":
-                this.chefTagMatchSelfPercent(effect, chef, 'basicPriceUseKnife');
-                break
-            case "BasicPriceUseStirfry":
-                this.chefTagMatchSelfPercent(effect, chef, 'basicPriceUseStirfry');
                 break;
-            case "BasicPriceUseFry":
-                this.chefTagMatchSelfPercent(effect, chef, 'basicPriceUseFry');
+            case "MaxEquipLimit":
+                if (effect.conditionType !== "ChefTag" || this.chefTagMatchSelf(effect, chef)) {
+                    if (effect.rarity >= 1 && effect.rarity <= 5) this.selfMaxEquipLimit[effect.rarity] += effect.value;
+                }
                 break;
-            case 'PerRank':
-                //处理不了 每制作一种神级料理场上厨师炸售价+10%
-                break
-
-            case "OpenTime":
-            case "Meat":
-            case "Vegetable":
-            case "Fish":
-
-            case "Creation":
-                break;
+            case "BasicPriceUseBake": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseBake"); break;
+            case "BasicPriceUseBoil": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseBoil"); break;
+            case "BasicPriceUseStirfry": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseStirfry"); break;
+            case "BasicPriceUseKnife": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseKnife"); break;
+            case "BasicPriceUseFry": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseFry"); break;
+            case "BasicPriceUseSteam": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseSteam"); break;
+            case "BasicPriceUseTasty": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseTasty"); break;
+            case "BasicPriceUseSalty": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseSalty"); break;
+            case "BasicPriceUseSpicy": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseSpicy"); break;
+            case "BasicPriceUseSweet": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseSweet"); break;
+            case "BasicPriceUseBitter": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseBitter"); break;
+            case "BasicPriceUseSour": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseSour"); break;
+            case "BasicPriceUseMeat": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseMeat"); break;
+            case "BasicPriceUseVegetable": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseVegetable"); break;
+            case "BasicPriceUseCreation": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseCreation"); break;
+            case "BasicPriceUseFish": this.chefTagMatchSelfPercent(effect, chef, "basicPriceUseFish"); break;
             default:
-                console.log('effect的type没有被考虑到,需要处理', skill, effect)
                 break;
         }
     }
-
 
     chefTagMatchSelfPercent(effect, chef, key) {
         if (effect.cal === 'Percent') {
@@ -400,6 +338,7 @@ export class SkillEffect {
     chefTagMatchSelf(effect, chef) {
         let conditionValueList = effect.conditionValueList
         let selfTag = chef.tags;
+        if (!selfTag || !conditionValueList) return false;
         for (let i = 0; i < selfTag.length; i++) {
             if (conditionValueList.indexOf(selfTag[i]) !== -1) {
                 //蒸类料理基础售价
@@ -517,11 +456,25 @@ export class SkillEffect {
                    // debugger
                     //厨具效果翻倍,目前来看都是用在贵客率上了，先不管
                     break;
-                case 'BasicPrice':
-                    //todo 待实现
-                    // 樊声 炎罗 小红帽 天女 乐乐妹 汤圆(汤圆的技能可能处理不了)
-                    // console.log('基础售价类技能还没有生效基础售价类技能还没有生效基础售价类技能还没有生效', skill, effect,chef)
+                case 'BasicPrice': {
+                    const isPct = effect.cal === 'Percent';
+                    const v = isPct ? effect.value / 100 : effect.value;
+                    if (effect.conditionType === 'CookbookRarity') {
+                        const list = effect.conditionValueList || [];
+                        for (let i = 0; i < list.length; i++) {
+                            if (isPct) this.baseRarity[list[i]] += v;
+                            else this.baseRarityAbs[list[i]] += v;
+                        }
+                    } else if (effect.conditionType === 'Rank') {
+                        this.baseExcessRank.push([effect.conditionValue, v]);
+                    } else if (effect.conditionType === 'FewerCookbookNum') {
+                        this.baseFewerCookbookNum.push([effect.conditionValue, v]);
+                    } else if (effect.conditionType == null) {
+                        if (isPct) this.basePrice += v;
+                        else this.basePriceAbs += v;
+                    }
                     break;
+                }
                 case 'BasicPriceUseStirfry':
                     //蒸类料理基础售价
                     if (effect.cal === 'Percent') {
@@ -589,41 +542,42 @@ export class SkillEffect {
                     }
                     break;
                 case 'BasicPriceUseBitter':
-                    //蒸类料理基础售价
                     if (effect.cal === 'Percent') {
                         this.basicPriceUseBitter += effect.value / 100;
                     }
                     break;
+                case 'BasicPriceUseMeat':
+                    if (effect.cal === 'Percent') this.basicPriceUseMeat += effect.value / 100;
+                    break;
+                case 'BasicPriceUseVegetable':
+                    if (effect.cal === 'Percent') this.basicPriceUseVegetable += effect.value / 100;
+                    break;
+                case 'BasicPriceUseCreation':
+                    if (effect.cal === 'Percent') this.basicPriceUseCreation += effect.value / 100;
+                    break;
+                case 'BasicPriceUseFish':
+                    if (effect.cal === 'Percent') this.basicPriceUseFish += effect.value / 100;
+                    break;
                 case 'CookbookPrice':
                     if (effect.cal === 'Percent') {
                         if (effect.conditionType === 'CookbookRarity') {
-                            //console.log(skill)
-                            //星级售价加成
                             let conditionValueList = effect.conditionValueList;
                             for (let i = 0; i < conditionValueList.length; i++) {
                                 this.rarity[conditionValueList[i]] += effect.value / 100
                             }
                         } else if (effect.conditionType === 'ExcessCookbookNum') {
-                            //大于等于多少份才技能生效
                             this.excessCookbookNum.push([effect.conditionValue, effect.value / 100])
                         } else if (effect.conditionType === 'FewerCookbookNum') {
-                            //小于等于多少份生效
                             this.fewerCookbookNum.push([effect.conditionValue, effect.value / 100])
                         } else if (effect.conditionType === 'Rank') {
-                            //制作的品质大于等于某个级别时，增加售价  1可 2优 3特 4神 5传
                             this.excessRank.push([effect.conditionValue, effect.value / 100])
-                        } else {
-                            console.log('出现了没考虑到的参数')
-                            console.log(skill, effect)
+                        } else if (effect.conditionType == null) {
+                            for (let r = 1; r <= 5; r++) this.rarity[r] += effect.value / 100
                         }
-                    } else {
-                        console.log('出现了没考虑到的参数')
-                        console.log(skill, effect)
                     }
                     break
-                case  "MaxEquipLimit":
-                    //增加最大做菜数量，感觉出神里用不大，不考虑
-
+                case "MaxEquipLimit":
+                    if (effect.rarity >= 1 && effect.rarity <= 5) this.selfMaxEquipLimit[effect.rarity] += effect.value;
                     break;
                 case  "MaterialReduce":
                     //制作料理时   食材消耗数量改动， 这个能增加做的份数， 但是估计增加份数比例最好的情况能代理20%左右的总收益

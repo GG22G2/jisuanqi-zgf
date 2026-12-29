@@ -1,4 +1,5 @@
 import {GodInference, OfficialGameData, MyGameData, Calculator} from './core.js'
+import {OptimizedGodInference} from './optEngine.js'
 
 
 class Task {
@@ -18,11 +19,15 @@ class Task {
     }
 
     static defaultTask(officialGameData, myGameData, rule, calConfig) {
-        const recipeReward = rule.recipeReward;
-        const materialCount = rule.materialCount;
-        let sexReward = rule.sexReward;
-        const inference = new GodInference(officialGameData, myGameData, recipeReward, sexReward, materialCount, calConfig);
-        return inference.refer();
+        if (calConfig && calConfig.useLegacyEngine === true) {
+            const recipeReward = rule.recipeReward;
+            const materialCount = rule.materialCount;
+            let sexReward = rule.sexReward;
+            const inference = new GodInference(officialGameData, myGameData, recipeReward, sexReward, materialCount, calConfig);
+            return inference.refer();
+        }
+        const opt = new OptimizedGodInference(officialGameData, myGameData, rule, calConfig);
+        return Promise.resolve(opt.solve());
     }
 
 
@@ -361,6 +366,9 @@ function parseData(gameData, myGameData, calConfig) {
     officialGameData.recipes = gameData.recipes;
     officialGameData.skills = gameData.skills;
     officialGameData.ambers = gameData.ambers
+    officialGameData.amberSuits = gameData.amberSuits || []
+    officialGameData.disks = gameData.disks || []
+    officialGameData.condiments = gameData.condiments || []
     officialGameData.quests = gameData.quests
     officialGameData.buffs = gameData.buffs
     officialGameData.intents = gameData.intents

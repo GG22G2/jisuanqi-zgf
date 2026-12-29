@@ -2157,6 +2157,18 @@ class CalConfig {
         this.chefRecipeTopK = 120;
         this.ruleBucketTopK = 30;
         this.scarceRecipeTopK = 40;
+        // New V3 / Full-Systems Engine options
+        this.useLegacyEngine = false;
+        this.enableFullAuras = true;
+        this.enableEquip = false;
+        this.enableDiskAmber = false;
+        this.enableCondiment = false;
+        this.uniqueEquip = true;
+        this.uniqueCondiment = false;
+        this.allowPartialQty = true;
+        this.beamWidth = 200;
+        this.maxGroupsKeep = 550;
+        this.lnsRounds = 4;
     }
 
 }
