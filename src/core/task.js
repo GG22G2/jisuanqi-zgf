@@ -677,4 +677,4 @@ function parseRule(officialGameData, jsonObjectRule) {
 }
 
 
-export {Task, parseData}
+export {Task, parseData, parseRule}

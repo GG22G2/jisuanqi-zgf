@@ -1,0 +1,332 @@
+mod disk_cond;
+mod price;
+mod qty_bb;
+mod stage01;
+mod stage2;
+mod types;
+
+use std::cell::UnsafeCell;
+use std::slice;
+use types::{parse_context, SolverState};
+
+struct StateCell(UnsafeCell<Option<SolverState>>);
+unsafe impl Sync for StateCell {}
+
+// Single-threaded per Web Worker instance -> safe zero-overhead global state
+static STATE: StateCell = StateCell(UnsafeCell::new(None));
+
+#[inline(always)]
+unsafe fn state_ref() -> Option<&'static SolverState> {
+    (*STATE.0.get()).as_ref()
+}
+
+#[inline(always)]
+unsafe fn state_mut() -> Option<&'static mut SolverState> {
+    (*STATE.0.get()).as_mut()
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_alloc(size: usize) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(size);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_free(ptr: *mut u8, size: usize) {
+    if !ptr.is_null() && size > 0 {
+        unsafe {
+            let _ = Vec::from_raw_parts(ptr, 0, size);
+        }
+    }
+}
+
+/// Initialize the solver context from a binary buffer written by JS (`wasmBridge.js`).
+/// Returns 1 on success, negative error code on failure.
+#[no_mangle]
+pub extern "C" fn init_context(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() || len < 16 {
+        return -10;
+    }
+    let bytes = unsafe { slice::from_raw_parts(ptr, len) };
+    match parse_context(bytes) {
+        Ok(st) => {
+            unsafe {
+                *STATE.0.get() = Some(st);
+            }
+            1
+        }
+        Err(code) => code,
+    }
+}
+
+/// Parity testing helper: compute exact single price for (chef_idx, rec_idx, qty).
+#[no_mangle]
+pub extern "C" fn test_single_price(chef_idx: u32, rec_idx: u32, qty: i32) -> i32 {
+    let st = match unsafe { state_ref() } {
+        Some(s) => s,
+        None => return -1,
+    };
+    let c = chef_idx as usize;
+    let r = rec_idx as usize;
+    if c >= st.chefs.len() || r >= st.recipes.r_count {
+        return -2;
+    }
+    let ch = &st.chefs[c];
+    price::cal_single_price(ch, &ch.base_se, &st.recipes, r, qty)
+}
+
+/// Parity testing helper: exact optimize_quantities on base context.
+#[no_mangle]
+pub extern "C" fn test_optimize_qty(
+    chefs9_ptr: *const i32,
+    recs9_ptr: *const i32,
+    max_nodes: i32,
+    allow_partial: i32,
+    out_qty9_ptr: *mut i32,
+) -> i32 {
+    let st = match unsafe { state_ref() } {
+        Some(s) => s,
+        None => return -1,
+    };
+    let c9_raw = unsafe { slice::from_raw_parts(chefs9_ptr, 9) };
+    let r9_raw = unsafe { slice::from_raw_parts(recs9_ptr, 9) };
+    let out_q = unsafe { slice::from_raw_parts_mut(out_qty9_ptr, 9) };
+    let mut chefs9 = [0usize; 9];
+    let mut recs9 = [0usize; 9];
+    for i in 0..9 {
+        chefs9[i] = c9_raw[i] as usize;
+        recs9[i] = r9_raw[i] as usize;
+    }
+    let cd: Vec<bool> = st.chefs.iter().map(|c| c.count_dep).collect();
+    let mut qty9 = [0i32; 9];
+    let sc = qty_bb::optimize_quantities(
+        &st.recipes,
+        &st.materials,
+        &st.base_p,
+        &cd,
+        &chefs9,
+        &recs9,
+        &mut qty9,
+        max_nodes,
+        allow_partial != 0,
+        None,
+        None,
+        |c, r, q| {
+            let ch = &st.chefs[c];
+            if !ch.count_dep {
+                st.base_p[c * st.recipes.r_count + r]
+            } else {
+                price::cal_single_price(ch, &ch.base_se, &st.recipes, r, q)
+            }
+        },
+    );
+    out_q.copy_from_slice(&qty9);
+    sc
+}
+
+/// Run Stage 0 (Multi-objective Beam + 280 partitions) + Stage 1 (LNS).
+/// Output buffer `out_ptr` layout (i32 array, caller allocates >= 256 i32s):
+/// - [0]: baseBest.score
+/// - [1..4]: baseBest.chefs[0..3]
+/// - [4..13]: baseBest.recipes[0..9]
+/// - [13..22]: baseBest.qty[0..9]
+/// - [22]: num_elites (<= 5)
+/// - For each elite e (stride 13): [score, c0, c1, c2, r0..r8]
+/// Returns 1 on success, 0 if no solution.
+#[no_mangle]
+pub extern "C" fn run_stage01(out_ptr: *mut i32) -> i32 {
+    let st = match unsafe { state_ref() } {
+        Some(s) => s,
+        None => return -1,
+    };
+    let res = match stage01::run_stage0_and_1(st) {
+        Some(r) => r,
+        None => return 0,
+    };
+    let out = unsafe { slice::from_raw_parts_mut(out_ptr, 256) };
+    out[0] = res.score;
+    out[1] = res.chefs[0] as i32;
+    out[2] = res.chefs[1] as i32;
+    out[3] = res.chefs[2] as i32;
+    for i in 0..9 {
+        out[4 + i] = res.recipes[i] as i32;
+        out[13 + i] = res.qty[i];
+    }
+    let n_elites = res.elites.len().min(5);
+    out[22] = n_elites as i32;
+    let mut off = 23;
+    for e in res.elites.iter().take(n_elites) {
+        out[off] = e.score;
+        out[off + 1] = e.chefs[0] as i32;
+        out[off + 2] = e.chefs[1] as i32;
+        out[off + 3] = e.chefs[2] as i32;
+        for i in 0..9 {
+            out[off + 4 + i] = e.recipes[i] as i32;
+        }
+        off += 13;
+    }
+    1
+}
+
+/// Evaluate a batch of tasks in fast screening mode!
+/// Input `tasks_ptr`: `task_count * 12` u16 values `[c0, c1, c2, r0..r8]`.
+/// Output `out_ptr`: up to `task_count * 13` i32 values `[grand_total, c0, c1, c2, r0..r8]`.
+/// Returns number of valid results written.
+#[no_mangle]
+pub extern "C" fn eval_batch_fast(
+    tasks_ptr: *const u16,
+    task_count: u32,
+    out_ptr: *mut i32,
+) -> u32 {
+    let st = match unsafe { state_mut() } {
+        Some(s) => s,
+        None => return 0,
+    };
+    let n = task_count as usize;
+    let tasks = unsafe { slice::from_raw_parts(tasks_ptr, n * 12) };
+    let out = unsafe { slice::from_raw_parts_mut(out_ptr, n * 13) };
+
+    let mut written = 0usize;
+    for i in 0..n {
+        let base = i * 12;
+        let c0 = tasks[base] as usize;
+        let c1 = tasks[base + 1] as usize;
+        let c2 = tasks[base + 2] as usize;
+        let mut rec9 = [0usize; 9];
+        for j in 0..9 {
+            rec9[j] = tasks[base + 3 + j] as usize;
+        }
+        if let Some(ev) = stage2::evaluate_full_team(st, c0, c1, c2, rec9, true) {
+            let ob = written * 13;
+            out[ob] = ev.grand_total;
+            out[ob + 1] = ev.team[0] as i32;
+            out[ob + 2] = ev.team[1] as i32;
+            out[ob + 3] = ev.team[2] as i32;
+            for j in 0..9 {
+                out[ob + 4 + j] = ev.rec9[j] as i32;
+            }
+            written += 1;
+        }
+    }
+    written as u32
+}
+
+/// Evaluate 1 team in full deep polish mode!
+/// Output `out_ptr` layout (caller allocates >= 128 i32s):
+/// - [0]: grand_total
+/// - [1]: score_after_disk
+/// - [2]: score_after_equip
+/// - [3]: condiment_gain
+/// - [4..7]: team[0..3]
+/// - [7..16]: rec9[0..9]
+/// - [16..25]: qty9[0..9]
+/// - [25..28]: equip_ids[0..3] (-1 = none)
+/// - [28..37]: dish_pre_cond9[0..9]
+/// - [37..40]: chef_cond_ids[0..3] (-1 = none)
+/// - [40..49]: cond_gains9[0..9]
+/// - [49..52]: has_disk[0..3] (0 or 1)
+/// - For each chef k=0..3 starting at offset 52 + k*16 (16 i32s per chef):
+///   - [+0]: suit_id (0=品级至上, 1=全技法, 2=强化玉)
+///   - [+1]: max_level
+///   - [+2]: eff_lv
+///   - [+3]: amber_price_gain
+///   - [+4]: slot_len
+///   - [+5..9]: slot_colors[0..4]
+///   - [+9..13]: amber_ids[0..4] (65534=席丰陨, 65535=无)
+///   - [+13..16]: dish_totals3[0..3]
+/// Total i32s = 52 + 48 = 100.
+/// Returns 1 on success, 0 if invalid.
+#[no_mangle]
+pub extern "C" fn eval_team_deep(
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    recs9_ptr: *const u16,
+    out_ptr: *mut i32,
+) -> i32 {
+    let st = match unsafe { state_mut() } {
+        Some(s) => s,
+        None => return -1,
+    };
+    let r9_raw = unsafe { slice::from_raw_parts(recs9_ptr, 9) };
+    let mut rec9 = [0usize; 9];
+    for i in 0..9 {
+        rec9[i] = r9_raw[i] as usize;
+    }
+    let mut best_ev = stage2::evaluate_full_team(st, c0 as usize, c1 as usize, c2 as usize, rec9, false);
+    let t0 = c0 as usize;
+    let t1 = c1 as usize;
+    let t2 = c2 as usize;
+    let has_next_0 = st.chefs[t0].next_len > 0;
+    let has_next_1 = st.chefs[t1].next_len > 0;
+    let has_next_2 = st.chefs[t2].next_len > 0;
+    if has_next_0 || has_next_1 || has_next_2 {
+        // Test all valid seat orderings for Next-aura chefs
+        let perms = [
+            [t0, t2, t1],
+            [t1, t0, t2],
+            [t1, t2, t0],
+            [t2, t0, t1],
+            [t2, t1, t0],
+        ];
+        let cnt_next = (has_next_0 as u8) + (has_next_1 as u8) + (has_next_2 as u8);
+        for p in &perms {
+            if cnt_next == 1 && st.chefs[p[2]].next_len > 0 {
+                continue;
+            }
+            if let Some(cand) = stage2::evaluate_full_team(st, p[0], p[1], p[2], rec9, false) {
+                if best_ev.as_ref().map_or(true, |b| cand.grand_total > b.grand_total) {
+                    best_ev = Some(cand);
+                }
+            }
+        }
+    } else if st.cfg.deep_search_mode {
+        // Multi-start reverse chef order breaks 1-opt/席丰陨 greedy slot-order bias!
+        if let Some(cand) = stage2::evaluate_full_team(st, t2, t1, t0, rec9, false) {
+            if best_ev.as_ref().map_or(true, |b| cand.grand_total > b.grand_total) {
+                best_ev = Some(cand);
+            }
+        }
+    }
+    let ev = match best_ev {
+        Some(e) => e,
+        None => return 0,
+    };
+    let out = unsafe { slice::from_raw_parts_mut(out_ptr, 128) };
+    out[0] = ev.grand_total;
+    out[1] = ev.score_after_disk;
+    out[2] = ev.score_after_equip;
+    out[3] = ev.condiment_gain;
+    for k in 0..3 {
+        out[4 + k] = ev.team[k] as i32;
+        out[25 + k] = ev.equip_ids[k];
+        out[37 + k] = ev.chef_cond_ids[k] as i32;
+        out[49 + k] = if ev.disk_results[k].is_some() { 1 } else { 0 };
+    }
+    for i in 0..9 {
+        out[7 + i] = ev.rec9[i] as i32;
+        out[16 + i] = ev.qty9[i];
+        out[28 + i] = ev.dish_pre_cond9[i];
+        out[40 + i] = ev.cond_gains9[i];
+    }
+    for k in 0..3 {
+        let base = 52 + k * 16;
+        if let Some(ref dr) = ev.disk_results[k] {
+            out[base] = dr.suit_id as i32;
+            out[base + 1] = dr.max_level as i32;
+            out[base + 2] = dr.eff_lv as i32;
+            out[base + 3] = dr.amber_price_gain;
+            out[base + 4] = dr.slot_len as i32;
+            for s in 0..4 {
+                out[base + 5 + s] = dr.slot_colors[s] as i32;
+                out[base + 9 + s] = dr.amber_ids[s] as i32;
+            }
+            for d in 0..3 {
+                out[base + 13 + d] = dr.dish_totals3[d];
+            }
+        }
+    }
+    1
+}

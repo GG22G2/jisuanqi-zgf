@@ -22,6 +22,14 @@
             </select>
           </div>
 
+          <div v-if="!calConfig.useLegacyEngine" class="form-row">
+            <label class="form-label">搜索强度</label>
+            <select v-model="calConfig.searchDepth" class="control">
+              <option value="extreme">深度冲榜 · Rust WASM 极限（广域初筛 + Top48 双起点 2-opt）</option>
+              <option value="standard">标准极速 · Rust WASM 加速（亚秒级出解）</option>
+            </select>
+          </div>
+
           <div class="form-row">
             <label class="form-label">数据范围</label>
             <select v-model="dataScope" class="control" @change="onDataScopeChange">
@@ -115,7 +123,9 @@
           <div class="progress-head">
             <span class="progress-stage">{{ progressInfo.stage }}</span>
             <span class="progress-nums">
-              <span v-if="progressInfo.workers > 1" class="progress-worker-pill">{{ progressInfo.workers }}核并行</span>
+              <span v-if="progressInfo.workers > 1 || progressInfo.backend" class="progress-worker-pill">
+                {{ progressInfo.workers }}核 {{ progressInfo.backend || '并行' }}
+              </span>
               <span>{{ progressInfo.percent }}%</span>
               <span class="progress-time">{{ (progressInfo.elapsedMs / 1000).toFixed(1) }}s</span>
             </span>
@@ -137,7 +147,9 @@
             <span class="top-score-tip">
               <template v-if="resultMeta">
                 用时 {{ resultMeta.elapsedMs }}ms
-                <template v-if="resultMeta.workersUsed > 1"> · {{ resultMeta.workersUsed }}核并行</template>
+                <template v-if="resultMeta.backend || resultMeta.workersUsed > 1">
+                  · {{ resultMeta.workersUsed || 1 }}核 {{ resultMeta.backend || '并行' }}
+                </template>
                 <template v-if="resultMeta.teamsScreened"> · 初筛 {{ resultMeta.teamsScreened }} 组 / 精修 {{ resultMeta.deepPolished }} 组</template>
                 <template v-if="resultMeta.diskGain"> · 心法盘/遗玉 +{{ resultMeta.diskGain }}</template>
                 <template v-if="resultMeta.condimentGain"> · 调料 +{{ resultMeta.condimentGain }}</template>
@@ -236,9 +248,9 @@
         <TabPanel class="tab-panel desc-panel">
         <div class="panel-card">
           <p>奖励倍数取自白采菊花，游戏数据取自图鉴网。</p>
-          <p>已升级至 V3 混合优化引擎（去重多目标束搜索 + 活跃三元组 + 280无序划分 + 非满份数精确分支定界 + 大邻域搜索 LNS）。</p>
-          <p>已支持：全跨厨师光环（Partial / Next）、食材减耗技能（解鲁/雷恩/泳舞鸥/绛/冬花）、Pareto 剪枝 3 星厨具、最顶级满级突破心法盘（真实红/绿/蓝颜色槽 + 第4万能槽 + 品级至上/全技法/强化玉 3 件套 + 席丰陨提上限）、42 种 3 星调料。</p>
-          <p>可切换“同原版空间”或“原版旧算法”直接同场对比分数与耗时。</p>
+          <p>已升级至 Rust WASM（SIMD128 + 栈上零分配）+ 多核 Web Worker 动态任务窃取引擎（多目标束搜索 + 280无序划分 + 非满份数精确分支定界 + 强化双起点 2-opt）。</p>
+          <p>已支持：全跨厨师光环（Partial / Next 自动最优座次 / PerRank / SameSkill / PerSkill）、食材减耗技能（解鲁/雷恩/泳舞鸥/绛/冬花）、全量 3 星厨具、满级突破心法盘（真实红/绿/蓝颜色槽 + 第4万能槽 + 品级至上/全技法/强化玉 3 件套 + 多席丰陨提上限）、1厨1调料 3 星调料。</p>
+          <p>支持「深度冲榜」与「标准极速」两档搜索强度，并保留「原版旧引擎」同场对照。</p>
         </div>
         </TabPanel>
       </TabPanels>
@@ -305,6 +317,7 @@ export default {
         beamWidth: isMobile ? 140 : 200,
         maxGroupsKeep: isMobile ? 400 : 550,
         lnsRounds: 4,
+        searchDepth: isMobile ? 'standard' : 'extreme',
       },
       legacy: {
         useLegacyEngine: true,
@@ -337,6 +350,7 @@ export default {
       config.enableCondiment = !!preset.enableCondiment
       config.uniqueEquip = preset.uniqueEquip !== false
       config.uniqueCondiment = !!preset.uniqueCondiment
+      if (preset.searchDepth) config.searchDepth = preset.searchDepth
       if (preset.beamWidth) config.beamWidth = preset.beamWidth
       if (preset.maxGroupsKeep) config.maxGroupsKeep = preset.maxGroupsKeep
       if (preset.lnsRounds) config.lnsRounds = preset.lnsRounds
@@ -371,6 +385,7 @@ export default {
         detail: '',
         bestScore: 0,
         workers: 1,
+        backend: '',
         elapsedMs: 0,
       },
       dataCode: '',
@@ -430,6 +445,7 @@ export default {
       this.calConfig.enableCondiment = !!preset.enableCondiment
       this.calConfig.uniqueEquip = preset.uniqueEquip !== false
       this.calConfig.uniqueCondiment = !!preset.uniqueCondiment
+      if (preset.searchDepth) this.calConfig.searchDepth = preset.searchDepth
       if (preset.beamWidth) this.calConfig.beamWidth = preset.beamWidth
       if (preset.maxGroupsKeep) this.calConfig.maxGroupsKeep = preset.maxGroupsKeep
       if (preset.lnsRounds) this.calConfig.lnsRounds = preset.lnsRounds
@@ -468,6 +484,7 @@ export default {
         detail: '正在拉取或解析比赛规则...',
         bestScore: 0,
         workers: 1,
+        backend: '',
         elapsedMs: 0,
       }
 

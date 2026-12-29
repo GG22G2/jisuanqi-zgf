@@ -2160,16 +2160,19 @@ export class OptimizedGodInference {
       }
     }
 
-    // Expanded pool: keep up to 110 top scoring aura/power chefs (~100% coverage of all meaningful aura chefs!)
+    // Expanded pool: keep up to 110 (standard) or 100% of specialChefs (extreme WASM mode)
+    const expandMax = cfg.searchDepth === 'extreme' ? specialChefs.length : 110;
     const expandChefs = specialChefs
       .slice()
       .sort((a, b) => chefPowerScore[b] - chefPowerScore[a])
-      .slice(0, Math.min(specialChefs.length, 110));
+      .slice(0, Math.min(specialChefs.length, expandMax));
 
     this._ctx = {
       prob, ownChefs, activeRecipes, calculator, specialCache,
+      nakedSkillEffects, equipProtos, compactEquipPool, fastEquipPool,
+      amberCatalog, condimentData, diskMap,
       enableFullAuras, enableEquip, enableDiskAmber, enableCondiment, anyCoupledSystem,
-      allowPartialQty, beamWidth, maxGroupsKeep, lnsRounds,
+      uniqueEquip, uniqueCondiment, allowPartialQty, beamWidth, maxGroupsKeep, lnsRounds,
       specialChefs, expandChefs, axisMap, axisWeight,
       evaluateFullTeam,
     };
@@ -2257,10 +2260,31 @@ export class OptimizedGodInference {
           if (ac === baseTeam[0] || ac === baseTeam[1] || ac === baseTeam[2]) continue;
           const t = baseTeam.slice();
           t[pos] = ac;
-          const hasNext = specialCache[ac].nexts.length > 0;
-          const orders = hasNext
-            ? [[ac, t[(pos + 1) % 3], t[(pos + 2) % 3]], [ac, t[(pos + 2) % 3], t[(pos + 1) % 3]]]
-            : [t];
+          const hasNext = specialCache[t[0]].nexts.length > 0
+            || specialCache[t[1]].nexts.length > 0
+            || specialCache[t[2]].nexts.length > 0;
+          let orders;
+          if (hasNext) {
+            // Generate all seatings where any Next-aura chef is NOT wasted in slot 2
+            const nextChefIdx = t.findIndex(ci => specialCache[ci].nexts.length > 0);
+            const nc = t[nextChefIdx];
+            const others = t.filter((_, idx) => idx !== nextChefIdx);
+            orders = [
+              [nc, others[0], others[1]],
+              [nc, others[1], others[0]],
+            ];
+            // If another chef also has Next, include remaining permutations
+            if (t.filter(ci => specialCache[ci].nexts.length > 0).length >= 2) {
+              orders.push(
+                [others[0], nc, others[1]],
+                [others[1], nc, others[0]],
+                [others[0], others[1], nc],
+                [others[1], others[0], nc],
+              );
+            }
+          } else {
+            orders = [t];
+          }
           for (const ord of orders) {
             const key = hasNext ? ord.join('>') : ord.slice().sort((a, b) => a - b).join(',');
             if (testedTeams.has(key)) continue;

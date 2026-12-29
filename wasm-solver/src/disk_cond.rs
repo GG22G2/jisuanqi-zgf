@@ -1,0 +1,396 @@
+use crate::price::{cal_price_and_base_fast, EffectiveChefTech};
+use crate::types::{ChefData, PriceAmber, RecipeSoA, SkillAmber, SkillEffect};
+
+pub const SUIT_RANK: u8 = 0;      // 品级至上
+pub const SUIT_ALL_SKILL: u8 = 1; // 全技法
+pub const SUIT_ENHANCE: u8 = 2;   // 强化玉
+
+/// Represents an amber chosen for a slot:
+/// - `0..65533`: amber_id from JS amber table
+/// - `65534`: 席丰陨 (+effLv 份)
+/// - `65535`: none ("无")
+pub const AMBER_ID_XIFENG: u16 = 65534;
+pub const AMBER_ID_NONE: u16 = 65535;
+
+#[derive(Copy, Clone, Debug)]
+pub struct DiskResult {
+    pub total_score: i32,
+    pub amber_price_gain: i32,
+    pub suit_id: u8,
+    pub max_level: i16,
+    pub eff_lv: i16,
+    pub slot_len: u8,
+    pub slot_colors: [u8; 4],
+    pub amber_ids: [u16; 4],
+    pub base_scores3: [f64; 3],
+    pub dish_totals3: [i32; 3],
+    pub any_sub_max_rank: bool,
+}
+
+#[inline(always)]
+fn eval_price_amber_gain_per_dish(
+    amber: &PriceAmber,
+    eff_lv: i16,
+    recipes: &RecipeSoA,
+    recs3: &[usize; 3],
+    base_scores3: &[f64; 3],
+    mut out3: Option<&mut [f64; 3]>,
+) -> f64 {
+    let mut gain = 0.0;
+    let lv_m1 = (eff_lv - 1) as f64;
+    for e in 0..(amber.eff_cnt as usize) {
+        let pct = (amber.eff_val[e] + amber.amp * lv_m1) / 100.0;
+        let kind = amber.eff_kind[e];
+        let mask = amber.eff_mask[e];
+        for d in 0..3 {
+            let r = recs3[d];
+            let hit = match kind {
+                0 => (recipes.skill_mask[r] & mask) != 0,
+                1 => {
+                    let fl = recipes.flavor_idx[r];
+                    fl < 6 && ((1u8 << fl) & mask) != 0
+                }
+                2 => {
+                    let rar = recipes.rarity[r];
+                    rar <= 5 && ((1u8 << rar) & mask) != 0
+                }
+                _ => false,
+            };
+            if hit {
+                let g = base_scores3[d] * pct;
+                gain += g;
+                if let Some(ref mut o) = out3 {
+                    o[d] += g;
+                }
+            }
+        }
+    }
+    gain
+}
+
+#[inline(always)]
+fn js_round(x: f64) -> i32 {
+    // JS Math.round(x) = Math.floor(x + 0.5)
+    (x + 0.5).floor() as i32
+}
+
+/// Exact Heart Method Disk + 3-Star Ambers + 3-Piece Suit Optimizer for 1 chef on 3 recipes!
+/// Zero heap allocations — 100% stack-based!
+pub fn optimize_disk_for_single_chef(
+    chef: &ChefData,
+    chef_se: &SkillEffect,
+    slots: &[u8], // length 0..=4 (already adjusted for 席丰陨!)
+    max_level: i16,
+    recipes: &RecipeSoA,
+    recs3: &[usize; 3],
+    qty3: &[i32; 3],
+    price_ambers: &[Vec<PriceAmber>; 4],
+    skill_ambers: &[SkillAmber],
+    forced_suit: Option<u8>,
+    extra_level_bonus: i16,
+) -> Option<DiskResult> {
+    let slot_len = slots.len().min(4);
+    let mut slot_colors = [0u8; 4];
+    for i in 0..slot_len {
+        slot_colors[i] = slots[i];
+    }
+
+    let suit_list: &[u8] = match forced_suit {
+        Some(SUIT_RANK) => &[SUIT_RANK],
+        Some(SUIT_ALL_SKILL) => &[SUIT_ALL_SKILL],
+        Some(SUIT_ENHANCE) => &[SUIT_ENHANCE],
+        _ => &[SUIT_RANK, SUIT_ALL_SKILL, SUIT_ENHANCE],
+    };
+
+    let mut best_res: Option<DiskResult> = None;
+
+    for &suit_id in suit_list {
+        let lv_bonus: i16 = if suit_id == SUIT_ENHANCE { 2 } else { 0 };
+        let eff_lv = max_level + lv_bonus + extra_level_bonus;
+
+        let mut se_suit = *chef_se;
+        if suit_id == SUIT_RANK {
+            se_suit.excess_rank[3] += 0.15;
+            se_suit.excess_rank[4] += 0.15;
+            se_suit.excess_rank[5] += 0.20;
+        } else if suit_id == SUIT_ALL_SKILL {
+            for a in 0..6 {
+                se_suit.tech_pct[a] += 0.15;
+            }
+        }
+
+        let score_with_skill_ambers = |skill_picks: &[(usize, usize)]| -> Option<DiskResult> {
+            let mut se_test = se_suit;
+            let mut used_mask = [false; 4];
+            let mut chosen_ids = [AMBER_ID_NONE; 4];
+            let lv_m1 = (eff_lv - 1) as f64;
+
+            for &(s_idx, sa_idx) in skill_picks {
+                used_mask[s_idx] = true;
+                let sa = &skill_ambers[sa_idx];
+                chosen_ids[s_idx] = sa.amber_id;
+                for a in 0..6 {
+                    if (sa.tech_mask & (1 << a)) != 0 {
+                        se_test.tech_pct[a] += (sa.tech_val[a] + sa.amp * lv_m1) / 100.0;
+                    }
+                }
+            }
+
+            let eff_tech = EffectiveChefTech::from(chef, &se_test);
+            let mut base_total = 0i32;
+            let mut base_scores3 = [0.0f64; 3];
+            let mut dish_base_totals3 = [0.0f64; 3];
+            let mut any_sub_max_rank = false;
+
+            for d in 0..3 {
+                let (sp, eff_base, ratio) =
+                    cal_price_and_base_fast(chef, &se_test, &eff_tech, recipes, recs3[d], qty3[d]);
+                if ratio == 0 {
+                    return None;
+                }
+                if ratio < 5 {
+                    any_sub_max_rank = true;
+                }
+                let dt = sp * qty3[d];
+                base_total += dt;
+                dish_base_totals3[d] = dt as f64;
+                base_scores3[d] = eff_base * (qty3[d] as f64);
+            }
+
+            // Fill remaining slots with best price amber matching slot color
+            let mut best_gain = [0.0f64; 4];
+            let mut best_idx = [usize::MAX; 4];
+            let mut best_id = [AMBER_ID_NONE; 4];
+
+            for color in 1..=3usize {
+                let list = &price_ambers[color];
+                let mut bg = 0.0f64;
+                let mut bi = usize::MAX;
+                let mut bid = AMBER_ID_NONE;
+                for (i, amb) in list.iter().enumerate() {
+                    let g = eval_price_amber_gain_per_dish(
+                        amb,
+                        eff_lv,
+                        recipes,
+                        recs3,
+                        &base_scores3,
+                        None,
+                    );
+                    if g > bg {
+                        bg = g;
+                        bi = i;
+                        bid = amb.amber_id;
+                    }
+                }
+                best_gain[color] = bg;
+                best_idx[color] = bi;
+                best_id[color] = bid;
+            }
+
+            // Best for wild slot (0): max across colors 1, 2, 3
+            let mut best_wild_col = 1usize;
+            if best_gain[2] > best_gain[best_wild_col] {
+                best_wild_col = 2;
+            }
+            if best_gain[3] > best_gain[best_wild_col] {
+                best_wild_col = 3;
+            }
+
+            let mut amber_price_gain = 0.0f64;
+            let mut dish_amber_gain3 = [0.0f64; 3];
+            for s in 0..slot_len {
+                if used_mask[s] {
+                    continue;
+                }
+                let col = slot_colors[s] as usize;
+                let src_col = if col == 0 { best_wild_col } else { col };
+                amber_price_gain += best_gain[src_col];
+                chosen_ids[s] = best_id[src_col];
+                let ai = best_idx[src_col];
+                if ai != usize::MAX {
+                    eval_price_amber_gain_per_dish(
+                        &price_ambers[src_col][ai],
+                        eff_lv,
+                        recipes,
+                        recs3,
+                        &base_scores3,
+                        Some(&mut dish_amber_gain3),
+                    );
+                }
+            }
+
+            let total_score = js_round((base_total as f64) + amber_price_gain);
+            let mut dish_totals3 = [
+                js_round(dish_base_totals3[0] + dish_amber_gain3[0]),
+                js_round(dish_base_totals3[1] + dish_amber_gain3[1]),
+                js_round(dish_base_totals3[2] + dish_amber_gain3[2]),
+            ];
+            let residual = total_score - (dish_totals3[0] + dish_totals3[1] + dish_totals3[2]);
+            if residual != 0 {
+                let mut best_d = 0usize;
+                if dish_totals3[1] > dish_totals3[best_d] { best_d = 1; }
+                if dish_totals3[2] > dish_totals3[best_d] { best_d = 2; }
+                dish_totals3[best_d] += residual;
+            }
+
+            Some(DiskResult {
+                total_score,
+                amber_price_gain: js_round(amber_price_gain),
+                suit_id,
+                max_level,
+                eff_lv,
+                slot_len: slot_len as u8,
+                slot_colors,
+                amber_ids: chosen_ids,
+                base_scores3,
+                dish_totals3,
+                any_sub_max_rank,
+            })
+        };
+
+        let pure_res = score_with_skill_ambers(&[]);
+        let need_skill_test = match pure_res {
+            Some(ref pr) => {
+                if best_res.as_ref().map_or(true, |b| pr.total_score > b.total_score) {
+                    best_res = Some(*pr);
+                }
+                pr.any_sub_max_rank
+            }
+            None => true,
+        };
+
+        if need_skill_test {
+            let mut rw_slots = [0usize; 4];
+            let mut rw_len = 0usize;
+            for s in 0..slot_len {
+                if slot_colors[s] == 1 || slot_colors[s] == 0 {
+                    rw_slots[rw_len] = s;
+                    rw_len += 1;
+                }
+            }
+            if rw_len > 0 {
+                let s0 = rw_slots[0];
+                for a in 0..skill_ambers.len() {
+                    if let Some(r1) = score_with_skill_ambers(&[(s0, a)]) {
+                        if best_res.as_ref().map_or(true, |b| r1.total_score > b.total_score) {
+                            best_res = Some(r1);
+                        }
+                    }
+                }
+                if rw_len >= 2 {
+                    let s1 = rw_slots[1];
+                    for a in 0..skill_ambers.len() {
+                        if let Some(r2) = score_with_skill_ambers(&[(s0, a), (s1, a)]) {
+                            if best_res.as_ref().map_or(true, |b| r2.total_score > b.total_score) {
+                                best_res = Some(r2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    best_res
+}
+
+/// Strictly 1 condiment per chef (applied to all 3 of that chef's dishes), with optional uniqueness across 3 chefs.
+pub fn solve_condiments_1_per_chef(
+    cond_k: usize,
+    r_cnt: usize,
+    cond_bonus: &[f32],
+    rec9: &[usize; 9],
+    bs9: &[f64; 9],
+    unique_condiment: bool,
+) -> (i32, [i16; 3], [i32; 9]) {
+    if cond_k == 0 || cond_bonus.is_empty() {
+        return (0, [-1; 3], [0; 9]);
+    }
+
+    #[derive(Copy, Clone)]
+    struct Cand {
+        cid: i16,
+        gain: f64,
+        g: [f64; 3],
+    }
+
+    let mut top3 = [[Cand { cid: -1, gain: 0.0, g: [0.0; 3] }; 3]; 3];
+    let mut top_len = [1usize; 3];
+
+    for k in 0..3 {
+        let r0 = rec9[k * 3];
+        let r1 = rec9[k * 3 + 1];
+        let r2 = rec9[k * 3 + 2];
+        let bs0 = bs9[k * 3];
+        let bs1 = bs9[k * 3 + 1];
+        let bs2 = bs9[k * 3 + 2];
+
+        for cid in 0..cond_k {
+            let off = cid * r_cnt;
+            let g0 = bs0 * (unsafe { *cond_bonus.get_unchecked(off + r0) } as f64);
+            let g1 = bs1 * (unsafe { *cond_bonus.get_unchecked(off + r1) } as f64);
+            let g2 = bs2 * (unsafe { *cond_bonus.get_unchecked(off + r2) } as f64);
+            let g_sum = g0 + g1 + g2;
+
+            let len = top_len[k];
+            if len < 3 || g_sum > top3[k][len - 1].gain {
+                let mut pos = if len < 3 {
+                    top_len[k] = len + 1;
+                    len
+                } else {
+                    2
+                };
+                while pos > 0 && g_sum > top3[k][pos - 1].gain {
+                    top3[k][pos] = top3[k][pos - 1];
+                    pos -= 1;
+                }
+                top3[k][pos] = Cand { cid: cid as i16, gain: g_sum, g: [g0, g1, g2] };
+            }
+        }
+    }
+
+    let mut chosen = [top3[0][0], top3[1][0], top3[2][0]];
+    if unique_condiment {
+        let mut best_sum = -1.0f64;
+        for ia in 0..top_len[0] {
+            let a = top3[0][ia];
+            for ib in 0..top_len[1] {
+                let b = top3[1][ib];
+                if a.cid >= 0 && b.cid == a.cid {
+                    continue;
+                }
+                for ic in 0..top_len[2] {
+                    let c = top3[2][ic];
+                    if c.cid >= 0 && (c.cid == a.cid || c.cid == b.cid) {
+                        continue;
+                    }
+                    let s = a.gain + b.gain + c.gain;
+                    if s > best_sum {
+                        best_sum = s;
+                        chosen = [a, b, c];
+                    }
+                }
+            }
+        }
+    }
+
+    let mut total_gain = 0i32;
+    let mut chef_cids = [-1i16; 3];
+    let mut gains9 = [0i32; 9];
+    for k in 0..3 {
+        let pick = chosen[k];
+        if pick.cid < 0 {
+            continue;
+        }
+        chef_cids[k] = pick.cid;
+        for j in 0..3 {
+            let gi = js_round(pick.g[j]);
+            if gi > 0 {
+                gains9[k * 3 + j] = gi;
+                total_gain += gi;
+            }
+        }
+    }
+
+    (total_gain, chef_cids, gains9)
+}

@@ -1,7 +1,10 @@
 import { OptimizedGodInference } from './optEngine.js';
 
 let activeWorkers = [];
+let activePendingCancel = [];
 let activeRunToken = 0;
+let cachedWasmBytes = null;
+let wasmFetchFailed = false;
 
 function nowMs() {
   return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
@@ -11,6 +14,32 @@ function getWorkerCount(calConfig) {
   if (calConfig && calConfig.workerCount > 0) return calConfig.workerCount;
   const hc = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
   return Math.min(8, Math.max(2, hc - 1));
+}
+
+async function loadWasmBytes() {
+  if (cachedWasmBytes) return cachedWasmBytes;
+  if (wasmFetchFailed || typeof fetch === 'undefined' || typeof WebAssembly === 'undefined') {
+    return null;
+  }
+  try {
+    const base = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.BASE_URL)
+      ? import.meta.env.BASE_URL
+      : '/';
+    const cleanBase = base.endsWith('/') ? base : `${base}/`;
+    const origin = (typeof self !== 'undefined' && self.location && self.location.origin)
+      ? self.location.origin
+      : '';
+    const url = origin ? `${origin}${cleanBase}wasm/bcjh_opt.wasm` : `${cleanBase}wasm/bcjh_opt.wasm`;
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength < 1024) throw new Error('Invalid WASM payload');
+    cachedWasmBytes = buf;
+    return cachedWasmBytes;
+  } catch (_) {
+    wasmFetchFailed = true;
+    return null;
+  }
 }
 
 function toPlainOfficial(officialGameData) {
@@ -88,11 +117,17 @@ function toPlainConfig(cfg) {
     beamWidth: cfg.beamWidth || 240,
     maxGroupsKeep: cfg.maxGroupsKeep || 650,
     lnsRounds: cfg.lnsRounds || 4,
+    searchDepth: cfg.searchDepth || 'extreme',
   };
 }
 
 export function cancelActiveSolve() {
   activeRunToken++;
+  const pending = activePendingCancel;
+  activePendingCancel = [];
+  for (let i = 0; i < pending.length; i++) {
+    try { pending[i](); } catch (_) {}
+  }
   for (let i = 0; i < activeWorkers.length; i++) {
     try { activeWorkers[i].terminate(); } catch (_) {}
   }
@@ -102,6 +137,19 @@ export function cancelActiveSolve() {
 function callWorker(worker, payload, onProgress) {
   return new Promise((resolve, reject) => {
     const reqId = Math.random().toString(36).slice(2);
+    let settled = false;
+    const cleanup = () => {
+      worker.removeEventListener('message', handler);
+      worker.removeEventListener('error', errHandler);
+      const idx = activePendingCancel.indexOf(onCancel);
+      if (idx >= 0) activePendingCancel.splice(idx, 1);
+    };
+    const onCancel = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(null);
+    };
     const handler = (ev) => {
       const msg = ev.data || {};
       if (msg.reqId !== reqId) return;
@@ -109,8 +157,9 @@ function callWorker(worker, payload, onProgress) {
         if (onProgress) onProgress(msg.done, msg.total, msg.localBest);
         return;
       }
-      worker.removeEventListener('message', handler);
-      worker.removeEventListener('error', errHandler);
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (msg.type === 'error') {
         reject(new Error(msg.message || 'Worker error'));
       } else {
@@ -118,10 +167,12 @@ function callWorker(worker, payload, onProgress) {
       }
     };
     const errHandler = (err) => {
-      worker.removeEventListener('message', handler);
-      worker.removeEventListener('error', errHandler);
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(err instanceof Error ? err : new Error(err?.message || 'Worker runtime error'));
     };
+    activePendingCancel.push(onCancel);
     worker.addEventListener('message', handler);
     worker.addEventListener('error', errHandler);
     worker.postMessage({ ...payload, reqId });
@@ -129,8 +180,8 @@ function callWorker(worker, payload, onProgress) {
 }
 
 /**
- * Multi-Core Web Worker Parallel Solver with Throttled Progress Reporting (>= 150ms)
- * Falls back transparently to single-threaded OptimizedGodInference in Node / non-Worker environments.
+ * Multi-Core Web Worker + Rust WASM SIMD128 Parallel Solver with Throttled Progress Reporting (>= 150ms)
+ * Falls back transparently to pure JS if WASM or Web Workers are unavailable.
  */
 export async function solveOptimizedParallel(officialGameData, myGameData, rule, calConfig, onProgress = null) {
   const tStart = nowMs();
@@ -155,6 +206,7 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
   // Throttled progress emitter (min 150ms between non-forced updates -> near-zero UI overhead)
   let lastEmitMs = 0;
   let globalBestScore = 0;
+  let activeBackend = 'WASM·SIMD';
   const emitProgress = (percent, stage, detail, force = false) => {
     if (!onProgress || isCancelled()) return;
     const now = nowMs();
@@ -166,19 +218,23 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
       detail,
       bestScore: globalBestScore,
       workers: workerCount,
+      backend: activeBackend,
       elapsedMs: Math.round(now - tStart),
     });
   };
 
   const workers = [];
   try {
-    emitProgress(2, '初始化多核计算引擎', `启动 ${workerCount} 核 Web Worker 线程池...`, true);
+    emitProgress(2, '初始化 Rust WASM 多核引擎', `加载 SIMD128 内核并启动 ${workerCount} 核 Worker...`, true);
+    const wasmBytes = await loadWasmBytes();
+    if (isCancelled()) return null;
+
     for (let i = 0; i < workerCount; i++) {
       workers.push(new Worker(new URL('./optWorker.js', import.meta.url), { type: 'module' }));
     }
     activeWorkers = workers;
 
-    // 1. Parallel Worker Initialization
+    // 1. Parallel Worker Initialization (each Worker instantiates its own ~487KB WASM instance)
     const initResults = await Promise.all(
       workers.map(w => callWorker(w, {
         type: 'init',
@@ -186,13 +242,18 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
         myData: plainMy,
         rule: plainRule,
         calConfig: plainCfg,
+        wasmBytes,
       }))
     );
     if (isCancelled()) return null;
     if (!initResults[0] || !initResults[0].ok) return null;
 
+    const usingWasm = initResults.every(r => r && r.backend === 'WASM·SIMD');
+    activeBackend = usingWasm ? 'WASM·SIMD' : 'JS';
+    const isExtreme = usingWasm && plainCfg.searchDepth === 'extreme';
+
     // 2. Stage 0 + Stage 1 on Worker 0 (non-blocking UI!)
-    emitProgress(10, '阶段 1/4 · 基础排布搜索', '多目标 Beam + 280 划分 + LNS 极速求解...', true);
+    emitProgress(10, '阶段 1/4 · 基础排布搜索', `${activeBackend} 多目标 Beam + 280 划分 + LNS 求解...`, true);
     const st01 = await callWorker(workers[0], { type: 'stage01' });
     if (isCancelled()) return null;
     if (!st01 || !st01.ok) return null;
@@ -206,8 +267,9 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
       if (res && res.meta) {
         res.meta.elapsedMs = elapsedMs;
         res.meta.workersUsed = 1;
+        res.meta.backend = activeBackend;
       }
-      emitProgress(100, '计算完成', `耗时 ${elapsedMs}ms`, true);
+      emitProgress(100, '计算完成', `${activeBackend} · 耗时 ${elapsedMs}ms`, true);
       return res ? [res] : null;
     }
 
@@ -230,7 +292,7 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
             let doneSum = 0;
             for (let k = 0; k < workerCount; k++) doneSum += donePerWorker[k];
             const pct = pctStart + (pctEnd - pctStart) * (doneSum / total);
-            emitProgress(pct, stageLabel, `${workerCount} 核并行初筛 ${doneSum}/${total} 组阵容`);
+            emitProgress(pct, stageLabel, `${workerCount} 核 ${activeBackend} 并行初筛 ${doneSum}/${total} 组阵容`);
           }).then(msg => msg.results || []);
         });
         const parts = await Promise.all(chunkPromises);
@@ -256,7 +318,7 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
             }
             finished++;
             const pct = pctStart + (pctEnd - pctStart) * (finished / total);
-            emitProgress(pct, stageLabel, `${workerCount} 核并行深度精修（含 2-opt）${finished}/${total} 组`, finished === total);
+            emitProgress(pct, stageLabel, `${workerCount} 核 ${activeBackend} 深度精修（含双起点 2-opt）${finished}/${total} 组`, finished === total);
           }
         };
         await Promise.all(workers.map((_, wi) => runner(wi)));
@@ -297,11 +359,17 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
         return picked;
       };
 
-      const roundSpecs = [
-        { label: '阶段 3/4 · 第 1 轮跨厨师扩展', seeds: () => pickTopUnexpanded(4, stage0Seed), p0: 30, p1: 44 },
-        { label: '阶段 3/4 · 第 2 轮跨厨师扩展', seeds: () => pickTopUnexpanded(3), p0: 44, p1: 54 },
-        { label: '阶段 3/4 · 第 3 轮跨厨师扩展', seeds: () => pickTopUnexpanded(2), p0: 54, p1: 62 },
-      ];
+      const roundSpecs = isExtreme
+        ? [
+            { label: '阶段 3/4 · 第 1 轮广域扩展', seeds: () => pickTopUnexpanded(6, stage0Seed), p0: 30, p1: 44 },
+            { label: '阶段 3/4 · 第 2 轮广域扩展', seeds: () => pickTopUnexpanded(4), p0: 44, p1: 54 },
+            { label: '阶段 3/4 · 第 3 轮广域扩展', seeds: () => pickTopUnexpanded(3), p0: 54, p1: 62 },
+          ]
+        : [
+            { label: '阶段 3/4 · 第 1 轮跨厨师扩展', seeds: () => pickTopUnexpanded(4, stage0Seed), p0: 30, p1: 44 },
+            { label: '阶段 3/4 · 第 2 轮跨厨师扩展', seeds: () => pickTopUnexpanded(3), p0: 44, p1: 54 },
+            { label: '阶段 3/4 · 第 3 轮跨厨师扩展', seeds: () => pickTopUnexpanded(2), p0: 54, p1: 62 },
+          ];
 
       for (const rs of roundSpecs) {
         const chosen = rs.seeds();
@@ -316,20 +384,21 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
       }
     }
 
-    // 5. Dynamic Work-Stealing Deep Full Polish (Top-20 distinct teams, with Exhaustive Equips + Multi-席丰陨 + 2-Opt!)
+    // 5. Dynamic Work-Stealing Deep Full Polish (Top-48 in WASM extreme, Top-20 in standard!)
     screenPool.sort((a, b) => b.grandTotal - a.grandTotal);
     const deepTasks = [];
     const deepDone = new Set();
-    const deepLimit = plainCfg.enableFullAuras ? 20 : 6;
+    const deepLimit = plainCfg.enableFullAuras ? (isExtreme ? 48 : 20) : (isExtreme ? 8 : 6);
     for (let i = 0; i < screenPool.length && deepTasks.length < deepLimit; i++) {
       const cand = screenPool[i];
-      const key = cand.team.join(',');
+      // WASM eval_team_deep auto-tests all Next-aura seatings & reverse multi-start, so deduplicate by unordered team!
+      const key = usingWasm ? cand.team.slice().sort((a, b) => a - b).join(',') : cand.team.join(',');
       if (deepDone.has(key)) continue;
       deepDone.add(key);
       deepTasks.push({ team: cand.team, rec9: cand.rec9 });
     }
 
-    emitProgress(63, '阶段 4/4 · Top-' + deepTasks.length + ' 深度精修', `${workerCount} 核并行精修（全3★厨具 + 多席丰陨 + 2-opt）...`, true);
+    emitProgress(63, `阶段 4/4 · Top-${deepTasks.length} 深度精修`, `${workerCount} 核 ${activeBackend} 精修（全3★厨具 + 多席丰陨 + 双起点 2-opt）...`, true);
     const deepResults = await runParallelEval(deepTasks, false, 63, 99, `阶段 4/4 · Top-${deepTasks.length} 深度精修`);
     if (isCancelled()) return null;
 
@@ -348,12 +417,12 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
     bestFormatted.meta.workersUsed = workerCount;
     bestFormatted.meta.teamsScreened = teamsScreened;
     bestFormatted.meta.deepPolished = deepTasks.length;
+    bestFormatted.meta.backend = activeBackend;
 
     globalBestScore = bestFormatted.score;
-    emitProgress(100, '计算完成', `${workerCount} 核并行 · 初筛 ${teamsScreened} 组 · 精修 ${deepTasks.length} 组 · 耗时 ${elapsedMs}ms`, true);
+    emitProgress(100, '计算完成', `${workerCount} 核 ${activeBackend} · 初筛 ${teamsScreened} 组 · 精修 ${deepTasks.length} 组 · 耗时 ${elapsedMs}ms`, true);
     return [bestFormatted];
   } finally {
-    // Cleanly release workers after solve finishes or errors/cancels
     if (runToken === activeRunToken) {
       for (let i = 0; i < workers.length; i++) {
         try { workers[i].terminate(); } catch (_) {}

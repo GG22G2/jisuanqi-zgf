@@ -22,6 +22,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Rust (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wasm-solver
+
+      - name: Build Rust WASM SIMD128 solver
+        run: |
+          cargo build --manifest-path wasm-solver/Cargo.toml --target wasm32-unknown-unknown --release
+          mkdir -p public/wasm
+          cp wasm-solver/target/wasm32-unknown-unknown/release/bcjh_opt.wasm public/wasm/bcjh_opt.wasm
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:

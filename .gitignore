@@ -28,6 +28,7 @@ temp
 .claude
 
 # Local Rust & test artifacts
+wasm-solver/target/
 rust-calculator/
 一键启动.bat
 *.exe

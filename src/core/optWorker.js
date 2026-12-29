@@ -1,6 +1,8 @@
 import { OptimizedGodInference } from './optEngine.js';
+import { WasmSolverBridge } from './wasmBridge.js';
 
 let engine = null;
+let wasmBridge = null;
 let testedTeams = new Set();
 
 function hydrateOfficialData(raw) {
@@ -18,38 +20,70 @@ function hydrateOfficialData(raw) {
   };
 }
 
-self.onmessage = (event) => {
+self.onmessage = async (event) => {
   const msg = event.data || {};
   const { type, reqId } = msg;
 
   try {
     if (type === 'init') {
       testedTeams = new Set();
+      wasmBridge = null;
       const official = hydrateOfficialData(msg.officialData);
       engine = new OptimizedGodInference(official, msg.myData, msg.rule, msg.calConfig);
       const ctx = engine.initContext();
+
+      let backend = 'JS';
+      if (ctx && msg.wasmBytes) {
+        try {
+          const bridge = await WasmSolverBridge.createFromBytes(msg.wasmBytes);
+          const deepSearchMode = msg.calConfig && msg.calConfig.searchDepth === 'extreme';
+          if (bridge.initFromEngine(engine, deepSearchMode)) {
+            wasmBridge = bridge;
+            backend = 'WASM·SIMD';
+          }
+        } catch (_wasmErr) {
+          // Graceful automatic fallback to pure JS engine (e.g. old browsers without SIMD128)
+          wasmBridge = null;
+          backend = 'JS';
+        }
+      }
+
       self.postMessage({
         type: 'initDone',
         reqId,
         ok: !!ctx,
         anyCoupledSystem: !!(ctx && ctx.anyCoupledSystem),
         enableFullAuras: !!(ctx && ctx.enableFullAuras),
+        backend,
       });
       return;
     }
 
     if (type === 'stage01') {
       const t0 = performance.now();
-      const res = engine.runStage0And1();
-      if (!res) {
+      let baseBest = null;
+      const anyCoupledSystem = !!(engine._ctx && engine._ctx.anyCoupledSystem);
+
+      if (wasmBridge) {
+        baseBest = wasmBridge.runStage0And1();
+      } else {
+        const res = engine.runStage0And1();
+        baseBest = res ? res.baseBest : null;
+      }
+
+      if (!baseBest) {
         self.postMessage({ type: 'stage01Done', reqId, ok: false });
         return;
       }
-      const { baseBest, anyCoupledSystem } = res;
+
       const elapsedMs = +(performance.now() - t0).toFixed(1);
       const basicResult = !anyCoupledSystem
         ? engine._formatBasicResult(engine._ctx.prob, baseBest, elapsedMs)
         : null;
+      if (basicResult && basicResult.meta) {
+        basicResult.meta.backend = wasmBridge ? 'WASM·SIMD' : 'JS';
+      }
+
       self.postMessage({
         type: 'stage01Done',
         reqId,
@@ -84,7 +118,7 @@ self.onmessage = (event) => {
     }
 
     if (type === 'evalBatch') {
-      const results = engine.evaluateBatch(msg.tasks, !!msg.fastMode, (done, total, localBest) => {
+      const emitBatchProg = (done, total, localBest) => {
         self.postMessage({
           type: 'batchProgress',
           reqId,
@@ -92,7 +126,35 @@ self.onmessage = (event) => {
           total,
           localBest,
         });
-      });
+      };
+
+      let results;
+      if (wasmBridge) {
+        if (msg.fastMode) {
+          results = wasmBridge.evalBatchFast(msg.tasks, emitBatchProg);
+        } else {
+          results = [];
+          let localBest = 0;
+          let lastEmit = performance.now();
+          const tasks = msg.tasks || [];
+          for (let i = 0; i < tasks.length; i++) {
+            const t = tasks[i];
+            const r = wasmBridge.evalTeamDeep(t.team, t.rec9);
+            if (r) {
+              if (r.grandTotal > localBest) localBest = r.grandTotal;
+              results.push(r);
+            }
+            const now = performance.now();
+            if (now - lastEmit >= 150 || i === tasks.length - 1) {
+              lastEmit = now;
+              emitBatchProg(i + 1, tasks.length, localBest);
+            }
+          }
+        }
+      } else {
+        results = engine.evaluateBatch(msg.tasks, !!msg.fastMode, emitBatchProg);
+      }
+
       self.postMessage({ type: 'evalDone', reqId, results });
       return;
     }
