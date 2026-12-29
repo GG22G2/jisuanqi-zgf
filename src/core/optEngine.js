@@ -519,7 +519,7 @@ function buildAmberCatalog(officialGameData) {
   return { byColorPrice, redSkillPercent, limitAmber };
 }
 
-function evalPriceAmberGain(entry, effLv, recipes3, baseScores3) {
+function evalPriceAmberGainPerDish(entry, effLv, recipes3, baseScores3, out3) {
   let gain = 0;
   for (let e = 0; e < entry.effs.length; e++) {
     const ef = entry.effs[e];
@@ -546,7 +546,11 @@ function evalPriceAmberGain(entry, effLv, recipes3, baseScores3) {
           }
           break;
       }
-      if (hit) gain += baseScores3[d] * pct;
+      if (hit) {
+        const g = baseScores3[d] * pct;
+        gain += g;
+        if (out3) out3[d] += g;
+      }
     }
   }
   return gain;
@@ -612,13 +616,16 @@ function optimizeDiskForSingleChef(calculator, chefWithEquip, diskInfo, maxLevel
       const cTest = { ...chefWithEquip, skillEffect: seTest };
       let baseTotal = 0;
       const baseScores3 = [0, 0, 0];
+      const dishBaseTotals3 = [0, 0, 0];
       let anySubMaxRank = false;
       for (let d = 0; d < 3; d++) {
         const qAdd = calculator.qualityAddNoEquip(cTest, seTest, calR3[d]);
         if (qAdd < 0) return null;
         if (qAdd < 1.0) anySubMaxRank = true;
         const sp = calSinglePriceEnhanced(calculator, cTest, calR3[d]);
-        baseTotal += sp * qty3[d];
+        const dt = sp * qty3[d];
+        baseTotal += dt;
+        dishBaseTotals3[d] = dt;
         baseScores3[d] = getEffectiveBasePrice(calculator, cTest, calR3[d], qAdd) * qty3[d];
       }
 
@@ -626,26 +633,33 @@ function optimizeDiskForSingleChef(calculator, chefWithEquip, diskInfo, maxLevel
       let amberPriceGain = 0;
       const bestByColor = {};
       for (const color of [1, 2, 3]) {
-        let bestG = 0, bestN = null;
+        let bestG = 0, bestN = null, bestEntry = null;
         const list = amberCatalog.byColorPrice[color];
         for (let i = 0; i < list.length; i++) {
-          const g = evalPriceAmberGain(list[i], effLv, recObjs3, baseScores3);
-          if (g > bestG) { bestG = g; bestN = list[i].name; }
+          const g = evalPriceAmberGainPerDish(list[i], effLv, recObjs3, baseScores3, null);
+          if (g > bestG) { bestG = g; bestN = list[i].name; bestEntry = list[i]; }
         }
-        bestByColor[color] = { gain: bestG, name: bestN };
+        bestByColor[color] = { gain: bestG, name: bestN, entry: bestEntry };
       }
       // Best for wild slot (0): max across colors 1, 2, 3
       let bestWild = bestByColor[1];
       if (bestByColor[2].gain > bestWild.gain) bestWild = bestByColor[2];
       if (bestByColor[3].gain > bestWild.gain) bestWild = bestByColor[3];
 
+      const dishAmberGain3 = [0, 0, 0];
       for (let s = 0; s < slots.length; s++) {
         if (usedMask[s]) continue;
         const col = slots[s];
         const pick = col === 0 ? bestWild : bestByColor[col];
         amberPriceGain += pick.gain;
         chosenNames[s] = pick.name || '无';
+        if (pick.entry) evalPriceAmberGainPerDish(pick.entry, effLv, recObjs3, baseScores3, dishAmberGain3);
       }
+      const dishTotals3 = [
+        Math.round(dishBaseTotals3[0] + dishAmberGain3[0]),
+        Math.round(dishBaseTotals3[1] + dishAmberGain3[1]),
+        Math.round(dishBaseTotals3[2] + dishAmberGain3[2]),
+      ];
 
       return {
         totalScore: Math.round(baseTotal + amberPriceGain),
@@ -657,6 +671,7 @@ function optimizeDiskForSingleChef(calculator, chefWithEquip, diskInfo, maxLevel
         slots,
         ambers: chosenNames,
         baseScores3,
+        dishTotals3,
         anySubMaxRank,
       };
     }
@@ -1940,39 +1955,59 @@ export class OptimizedGodInference {
           }
         }
 
+        // 6. 3-Star Condiments: STRICTLY 1 condiment per chef (applies to all 3 dishes of that chef, matching real game!)
         let cGainTot = 0;
         const chConds = new Array(9).fill('');
+        const chefCondiments = ['', '', ''];
         const cGains9 = new Int32Array(9);
         if (enableCondiment && condimentData && condimentData.K > 0) {
-          if (!uniqueCondiment) {
-            for (let i = 0; i < 9; i++) {
-              const r = targetRec9[i];
-              const cId = condimentData.bestCondForRecipe[r];
-              if (cId >= 0) {
-                const g = Math.round(bs9Out[i] * condimentData.bestBonusForRecipe[r]);
-                cGains9[i] = g;
-                cGainTot += g;
-                chConds[i] = condimentData.conds[cId].name;
+          const { K, bonus, conds } = condimentData;
+          // Top-3 best condiments per chef k
+          const top3Conds = [[], [], []];
+          for (let k = 0; k < 3; k++) {
+            const r0 = targetRec9[k * 3], r1 = targetRec9[k * 3 + 1], r2 = targetRec9[k * 3 + 2];
+            const bs0 = bs9Out[k * 3], bs1 = bs9Out[k * 3 + 1], bs2 = bs9Out[k * 3 + 2];
+            const best = [{ cid: -1, gain: 0, g0: 0, g1: 0, g2: 0 }];
+            for (let cid = 0; cid < K; cid++) {
+              const off = cid * R;
+              const g0 = bs0 * bonus[off + r0];
+              const g1 = bs1 * bonus[off + r1];
+              const g2 = bs2 * bonus[off + r2];
+              const gSum = g0 + g1 + g2;
+              if (gSum > best[best.length - 1].gain || best.length < 3) {
+                best.push({ cid, gain: gSum, g0, g1, g2 });
+                best.sort((a, b) => b.gain - a.gain);
+                if (best.length > 3) best.length = 3;
               }
             }
-          } else {
-            const { K, bonus } = condimentData;
-            const w9 = new Float64Array(9 * K);
-            for (let i = 0; i < 9; i++) {
-              const r = targetRec9[i];
-              const bs = bs9Out[i];
-              for (let k = 0; k < K; k++) {
-                const b = bonus[k * R + r];
-                if (b > 0) w9[i * K + k] = bs * b;
+            top3Conds[k] = best;
+          }
+          let chosen3 = [top3Conds[0][0], top3Conds[1][0], top3Conds[2][0]];
+          if (uniqueCondiment) {
+            let bestSum = -1;
+            for (const a of top3Conds[0]) {
+              for (const b of top3Conds[1]) {
+                if (a.cid >= 0 && b.cid === a.cid) continue;
+                for (const c of top3Conds[2]) {
+                  if (c.cid >= 0 && (c.cid === a.cid || c.cid === b.cid)) continue;
+                  const s = a.gain + b.gain + c.gain;
+                  if (s > bestSum) { bestSum = s; chosen3 = [a, b, c]; }
+                }
               }
             }
-            const km = solveCondimentMatching(w9, K);
-            cGainTot = km.gain;
-            for (let i = 0; i < 9; i++) {
-              const cid = km.assigned[i];
-              if (cid >= 0) {
-                chConds[i] = condimentData.conds[cid].name;
-                cGains9[i] = Math.round(w9[i * K + cid]);
+          }
+          for (let k = 0; k < 3; k++) {
+            const pick = chosen3[k];
+            if (!pick || pick.cid < 0) continue;
+            const cName = conds[pick.cid].name;
+            chefCondiments[k] = cName;
+            const gs = [pick.g0, pick.g1, pick.g2];
+            for (let j = 0; j < 3; j++) {
+              const gInt = Math.round(gs[j]);
+              if (gInt > 0) {
+                cGains9[k * 3 + j] = gInt;
+                chConds[k * 3 + j] = cName;
+                cGainTot += gInt;
               }
             }
           }
@@ -1989,6 +2024,7 @@ export class OptimizedGodInference {
           equips: targetEqRes.equips.map(e => e.name),
           finalEqChefs: fEqChefs,
           diskResults: dResOut,
+          chefCondiments,
           chosenCondiments: chConds,
           condGains9: cGains9,
           auraBadges: team.map(ci => specialCache[ci].auraDesc),
@@ -2278,14 +2314,17 @@ export class OptimizedGodInference {
         const idx = k * 3 + j;
         const rObj = activeRecipes[bestFull.rec9[idx]];
         const q = bestFull.qty9[idx];
-        const eqSp = calSinglePriceEnhanced(calculator, bestFull.finalEqChefs[k], new CalRecipe(rObj, q));
         const cGain = bestFull.condGains9[idx];
-        const totalWithCond = eqSp * q + cGain;
+        // Use exact post-disk (品级至上 + 遗玉) total when disk is enabled so per-dish prices sum strictly to grandTotal!
+        const dishPreCond = dr && dr.dishTotals3
+          ? dr.dishTotals3[j]
+          : calSinglePriceEnhanced(calculator, bestFull.finalEqChefs[k], new CalRecipe(rObj, q)) * q;
+        const finalTotal = dishPreCond + cGain;
         return {
           recipe: rObj.name,
           count: q,
-          singlePrice: Math.round(totalWithCond / q),
-          totalPrice: totalWithCond,
+          singlePrice: Math.round(finalTotal / q),
+          totalPrice: finalTotal,
           condiment: bestFull.chosenCondiments[idx] || '',
           condimentGain: cGain,
         };
@@ -2293,6 +2332,7 @@ export class OptimizedGodInference {
       return {
         chef: cObj.name,
         equip: bestFull.equips[k] || '',
+        condiment: (bestFull.chefCondiments && bestFull.chefCondiments[k]) || '',
         auraDesc: bestFull.auraBadges[k] || [],
         disk: dr ? {
           level: dr.maxLevel,

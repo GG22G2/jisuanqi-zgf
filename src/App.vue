@@ -50,7 +50,7 @@
             </label>
             <label v-if="calConfig.enableCondiment && !calConfig.useLegacyEngine" class="toggle-chip">
               <input v-model="calConfig.uniqueCondiment" type="checkbox" />
-              <span>9菜调料不重复(KM)</span>
+              <span>3厨调料不重复</span>
             </label>
           </div>
 
@@ -167,7 +167,10 @@
             </div>
             <div class="chef-head">
               <div class="chef-name">{{ topChef.chef }}</div>
-              <div class="chef-equip">厨具：{{ topChef.equip || '未佩戴' }}</div>
+              <div class="chef-equip">
+                厨具：{{ topChef.equip || '未佩戴' }}
+                <template v-if="topChef.condiment"> · 调料：{{ topChef.condiment }}</template>
+              </div>
             </div>
             <div v-if="topChef.disk" class="chef-disk-box">
               <div class="disk-header">
