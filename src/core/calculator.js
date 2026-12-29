@@ -41,38 +41,38 @@ export class Calculator {
         let ratio = 5, t, s;
         if (recipe.bake !== 0) {
             s = (chef.bake + effect.bake) * (1 + effect.bakePercent);
-            s = Math.max(0, s);
-            t = this.quality[(s | 0)][recipe.bake];
+            s = s > 0 ? (s | 0) : 0;
+            t = (s / recipe.bake) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.boil !== 0) {
             s = (chef.boil + effect.boil) * (1 + effect.boilPercent);
-            s = Math.max(0, s);
-            t = this.quality[(s | 0)][recipe.boil];
+            s = s > 0 ? (s | 0) : 0;
+            t = (s / recipe.boil) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.stirfry !== 0) {
             s = (chef.stirfry + effect.stirfry) * (1 + effect.stirfryPercent);
-            s = Math.max(0, s);
-            t = this.quality[(s | 0)][recipe.stirfry];
+            s = s > 0 ? (s | 0) : 0;
+            t = (s / recipe.stirfry) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.knife !== 0) {
             s = (chef.knife + effect.knife) * (1 + effect.knifePercent);
-            s = Math.max(0, s);
-            t = this.quality[(s | 0)][recipe.knife];
+            s = s > 0 ? (s | 0) : 0;
+            t = (s / recipe.knife) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.fry !== 0) {
             s = (chef.fry + effect.fry) * (1 + effect.fryPercent);
-            s = Math.max(0, s);
-            t = this.quality[(s | 0)][recipe.fry];
+            s = s > 0 ? (s | 0) : 0;
+            t = (s / recipe.fry) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.steam !== 0) {
             s = (chef.steam + effect.steam) * (1 + effect.steamPercent);
-            s = Math.max(0, s);
-            t = this.quality[(s | 0)][recipe.steam];
+            s = s > 0 ? (s | 0) : 0;
+            t = (s / recipe.steam) | 0;
             ratio = t < ratio ? t : ratio;
         }
         return this.qualityAdd[(ratio | 0)];

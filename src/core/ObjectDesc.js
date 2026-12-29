@@ -588,6 +588,11 @@ export class SkillEffect {
 
                 case  "InvitationApearRate":
                 case  "SpecialInvitationRate":
+                case  "InvitationRewardCount":
+                case  "AmberDiskLevel":
+                case  "ChanceAdd":
+                case  "Condiment_Gain":
+                case  "OpenTime":
 
                 case   "Vegetable":
                 case   "Meat":

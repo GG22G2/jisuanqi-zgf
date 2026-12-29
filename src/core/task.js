@@ -1,9 +1,10 @@
 import {GodInference, OfficialGameData, MyGameData, Calculator} from './core.js'
 import {OptimizedGodInference} from './optEngine.js'
+import {solveOptimizedParallel, cancelActiveSolve} from './optPool.js'
 
 
 class Task {
-    static main(officialGameData, myGameData, ruleStr, config) {
+    static main(officialGameData, myGameData, ruleStr, config, onProgress = null) {
 
         let rule = parseRule(officialGameData, ruleStr)
         if (rule == null) {
@@ -11,14 +12,14 @@ class Task {
         }
         //  Task.questParse(officialGameData)
         // yanhui(officialGameData)
-        let TopResult = Task.defaultTask(officialGameData, myGameData, rule, config);
+        let TopResult = Task.defaultTask(officialGameData, myGameData, rule, config, onProgress);
         //let TopResult = Task.testTask(officialGameData, myGameData);
         return TopResult;
         // Task.maxGood(officialGameData, myGameData)
         //App.testTask(officialGameData, myGameData);
     }
 
-    static defaultTask(officialGameData, myGameData, rule, calConfig) {
+    static defaultTask(officialGameData, myGameData, rule, calConfig, onProgress = null) {
         if (calConfig && calConfig.useLegacyEngine === true) {
             const recipeReward = rule.recipeReward;
             const materialCount = rule.materialCount;
@@ -26,8 +27,7 @@ class Task {
             const inference = new GodInference(officialGameData, myGameData, recipeReward, sexReward, materialCount, calConfig);
             return inference.refer();
         }
-        const opt = new OptimizedGodInference(officialGameData, myGameData, rule, calConfig);
-        return Promise.resolve(opt.solve());
+        return solveOptimizedParallel(officialGameData, myGameData, rule, calConfig, onProgress);
     }
 
 

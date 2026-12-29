@@ -95,11 +95,39 @@
             <button
               type="button"
               class="btn-primary"
-              :disabled="currentRule === ''"
+              :disabled="currentRule === '' || isCalculating"
               @click="calculator"
             >
-              计算
+              {{ isCalculating ? '计算中...' : '计算' }}
             </button>
+            <button
+              v-if="isCalculating && !calConfig.useLegacyEngine"
+              type="button"
+              class="btn-cancel"
+              @click="cancelCalc"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+
+        <div v-if="isCalculating" class="progress-card">
+          <div class="progress-head">
+            <span class="progress-stage">{{ progressInfo.stage }}</span>
+            <span class="progress-nums">
+              <span v-if="progressInfo.workers > 1" class="progress-worker-pill">{{ progressInfo.workers }}核并行</span>
+              <span>{{ progressInfo.percent }}%</span>
+              <span class="progress-time">{{ (progressInfo.elapsedMs / 1000).toFixed(1) }}s</span>
+            </span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" :style="{ width: progressInfo.percent + '%' }"></div>
+          </div>
+          <div class="progress-foot">
+            <span class="progress-detail">{{ progressInfo.detail }}</span>
+            <span v-if="progressInfo.bestScore > 0" class="progress-live-best">
+              当前最优 <strong>{{ progressInfo.bestScore }}</strong>
+            </span>
           </div>
         </div>
 
@@ -109,6 +137,8 @@
             <span class="top-score-tip">
               <template v-if="resultMeta">
                 用时 {{ resultMeta.elapsedMs }}ms
+                <template v-if="resultMeta.workersUsed > 1"> · {{ resultMeta.workersUsed }}核并行</template>
+                <template v-if="resultMeta.teamsScreened"> · 初筛 {{ resultMeta.teamsScreened }} 组 / 精修 {{ resultMeta.deepPolished }} 组</template>
                 <template v-if="resultMeta.diskGain"> · 心法盘/遗玉 +{{ resultMeta.diskGain }}</template>
                 <template v-if="resultMeta.condimentGain"> · 调料 +{{ resultMeta.condimentGain }}</template>
               </template>
@@ -118,7 +148,7 @@
           <span class="top-score-value">{{ topScore }}</span>
         </div>
 
-        <div v-else class="empty-result-card">
+        <div v-else-if="!isCalculating" class="empty-result-card">
           <div class="empty-result-title">还没有计算结果</div>
           <div class="empty-result-desc">选择规则后点击"计算"，结果会在这里展示。</div>
         </div>
@@ -230,6 +260,7 @@
 import { TabGroup, TabList, Tab, TabPanels, TabPanel } from '@headlessui/vue'
 import { CalConfig } from './core/core.js'
 import { parseData, Task } from './core/task.js'
+import { cancelActiveSolve } from './core/optPool.js'
 import { markRaw, toRaw } from 'vue'
 
 export default {
@@ -329,6 +360,16 @@ export default {
       calConfig,
       percentage: 0,
       showPercentage: false,
+      isCalculating: false,
+      calcCancelled: false,
+      progressInfo: {
+        percent: 0,
+        stage: '准备中...',
+        detail: '',
+        bestScore: 0,
+        workers: 1,
+        elapsedMs: 0,
+      },
       dataCode: '',
       currentRule: '',
       ruleList: [],
@@ -347,7 +388,15 @@ export default {
   async created() {
     this.init()
     window.onmessage = (event) => {
-      this.percentage = Math.round(event.data)
+      const pct = Math.round(event.data)
+      if (!Number.isNaN(pct)) {
+        this.percentage = pct
+        if (this.isCalculating && this.calConfig.useLegacyEngine) {
+          this.progressInfo.percent = Math.max(0, Math.min(100, pct))
+          this.progressInfo.stage = '原版旧引擎计算中...'
+          this.progressInfo.detail = `旧版 DFS / GPU 枚举进度 ${this.progressInfo.percent}%`
+        }
+      }
     }
   },
   methods: {
@@ -385,10 +434,19 @@ export default {
       if (preset.recipeLimit) this.calConfig.recipeLimit = preset.recipeLimit
       if (preset.filterScoreRate) this.calConfig.filterScoreRate = preset.filterScoreRate
     },
+    cancelCalc() {
+      this.calcCancelled = true
+      cancelActiveSolve()
+      this.isCalculating = false
+      this.showPercentage = false
+      this.errorNotify('已取消计算', '已中止所有后台计算线程', 'info')
+    },
     async calculator() {
       this.topChefs.length = 0
       this.topScore = null
       this.resultMeta = null
+      this.calcCancelled = false
+
       const { officialGameData, myGameData } = await this.loadData()
       if (myGameData == null || officialGameData == null) {
         const msg = this.dataScope === 'owned_max'
@@ -400,6 +458,15 @@ export default {
 
       this.percentage = 0
       this.showPercentage = true
+      this.isCalculating = true
+      this.progressInfo = {
+        percent: 2,
+        stage: this.calConfig.useLegacyEngine ? '原版旧引擎启动中...' : '准备多核计算...',
+        detail: '正在拉取或解析比赛规则...',
+        bestScore: 0,
+        workers: 1,
+        elapsedMs: 0,
+      }
 
       let ruleStr = null
       try {
@@ -412,20 +479,36 @@ export default {
         // 忽略后续统一处理 ruleStr 为空
       }
       if (ruleStr == null) {
+        this.isCalculating = false
+        this.showPercentage = false
         this.errorNotify('获取规则失败', '', 'error')
         return
       }
 
-      const topResult = await Task.main(officialGameData, myGameData, ruleStr, this.calConfig)
-      if (topResult == null || !topResult[0]) {
-        this.errorNotify('无法计算', '规则不符合预期', 'error')
-        this.deleteRule(this.currentRule)
-        return
+      try {
+        const topResult = await Task.main(officialGameData, myGameData, ruleStr, this.calConfig, (p) => {
+          if (!this.isCalculating) return
+          this.percentage = p.percent
+          this.progressInfo = p
+        })
+        if (this.calcCancelled) return
+        if (topResult == null || !topResult[0]) {
+          this.errorNotify('无法计算', '规则不符合预期', 'error')
+          this.deleteRule(this.currentRule)
+          return
+        }
+        this.topChefs = topResult[0].chefs
+        this.topScore = topResult[0].score
+        this.resultMeta = topResult[0].meta || null
+      } catch (err) {
+        if (!this.calcCancelled) {
+          console.error(err)
+          this.errorNotify('计算异常', err && err.message ? err.message : String(err), 'error')
+        }
+      } finally {
+        this.isCalculating = false
+        this.showPercentage = false
       }
-
-      this.topChefs = topResult[0].chefs
-      this.topScore = topResult[0].score
-      this.resultMeta = topResult[0].meta || null
     },
     errorNotify(title, message, type) {
       const id = this.nextNotificationId
@@ -806,6 +889,107 @@ export default {
   opacity: 1;
   cursor: not-allowed;
   box-shadow: none;
+}
+
+.btn-cancel {
+  border: 1px solid #d7c7c7;
+  background: #fff5f5;
+  color: #b43c3c;
+  border-radius: 8px;
+  height: 34px;
+  padding: 0 12px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.btn-cancel:hover {
+  background: #ffe7e7;
+  border-color: #e2a5a5;
+}
+
+.progress-card {
+  margin: 12px 0 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f5fbf8;
+  border: 1px solid #c5dfd3;
+  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.progress-stage {
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.progress-nums {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-primary);
+}
+
+.progress-worker-pill {
+  background: #dff3ea;
+  color: #1d6452;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.progress-time {
+  color: var(--color-muted);
+  font-weight: 500;
+  min-width: 34px;
+  text-align: right;
+}
+
+.progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: #dcebe4;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2f8a74, #4db397);
+  transition: width 0.16s ease-out;
+}
+
+.progress-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--color-muted);
+  flex-wrap: wrap;
+}
+
+.progress-live-best {
+  color: #1d6452;
+}
+
+.progress-live-best strong {
+  font-size: 13px;
+  color: #145343;
 }
 
 .top-score-card {

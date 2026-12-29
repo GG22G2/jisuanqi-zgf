@@ -1144,8 +1144,8 @@ export class OptimizedGodInference {
     this.calConfig = calConfig;
   }
 
-  solve() {
-    const tStart = nowMs();
+  initContext() {
+    if (this._ctx) return this._ctx;
     const cfg = this.calConfig || {};
     const enableFullAuras = cfg.enableFullAuras === true;
     const enableEquip = cfg.useEquip === true || cfg.enableEquip === true;
@@ -1154,8 +1154,8 @@ export class OptimizedGodInference {
     const uniqueEquip = cfg.uniqueEquip !== false;         // default: 3 chefs don't reuse same 1-copy equip
     const uniqueCondiment = cfg.uniqueCondiment === true;  // default: false (no inventory limit)
     const allowPartialQty = cfg.allowPartialQty !== false; // default: true
-    const beamWidth = cfg.beamWidth || 200;
-    const maxGroupsKeep = cfg.maxGroupsKeep || 550;
+    const beamWidth = cfg.beamWidth || 240;
+    const maxGroupsKeep = cfg.maxGroupsKeep || 650;
     const lnsRounds = cfg.lnsRounds || 4;
 
     const officialGameData = this.officialGameData;
@@ -1289,28 +1289,12 @@ export class OptimizedGodInference {
       },
     };
 
-    // =========================================================================
-    // STAGE 0: Multi-Objective Deduplicated Beam + Active Triples + 280 Partitions
-    // =========================================================================
-    const elites = this._runStage0Beam(prob, { beamWidth, maxGroupsKeep, eliteKeep: 12 });
-    if (elites.length === 0) return null;
-
-    // =========================================================================
-    // STAGE 1: Exact Quantity Polishing + Fast-Screened LNS
-    // =========================================================================
-    const baseBest = this._runStage1LNS(prob, elites, { allowPartialQty, lnsRounds });
-
     const anyCoupledSystem = enableFullAuras || enableEquip || enableDiskAmber || enableCondiment;
-    if (!anyCoupledSystem) {
-      const elapsedMs = +(nowMs() - tStart).toFixed(1);
-      return [this._formatBasicResult(prob, baseBest, elapsedMs)];
-    }
 
     // =========================================================================
-    // STAGE 2: Full Coupled Systems (Full Auras + MaterialReduce + Pareto 3* Equips
-    //          + Breakthrough Max-Level Heart Disk & 3-Piece Suits & 席丰陨 + 3* Condiments)
+    // STAGE 2 Precomputation (shared across all evaluations & worker tasks)
     // =========================================================================
-    const specialCache = ownChefs.map(c => extractChefSpecialSkills(officialGameData, c));
+    const specialCache = anyCoupledSystem ? ownChefs.map(c => extractChefSpecialSkills(officialGameData, c)) : [];
     const diskMap = new Map((officialGameData.disks || []).map(d => [d.diskId, d]));
     const equipProtos = enableEquip ? buildEquipPrototypes(officialGameData) : [];
     const compactEquipPool = enableEquip ? buildCompactEquipPool(equipProtos) : [];
@@ -1706,6 +1690,93 @@ export class OptimizedGodInference {
           }
           if (!imp) break;
         }
+
+        // Bottleneck 2-Opt Swap (deep polish): simultaneously swap pairs of dishes sharing scarce/bottleneck ingredients!
+        // Breaks 1-opt local optima where freeing a scarce ingredient requires replacing 2 dishes together.
+        const usedMat = new Int32Array(47);
+        for (let i = 0; i < 9; i++) {
+          const r = curRec9[i];
+          const ml = matLen[r];
+          const base = r * 6;
+          const red = matReduceBySlot ? matReduceBySlot[i] : null;
+          for (let j = 0; j < ml; j++) {
+            const mId = matIds[base + j];
+            const mq = red && red[mId] > 0 ? Math.max(1, matQtys[base + j] - red[mId]) : matQtys[base + j];
+            usedMat[mId] += mq * curQty9[i];
+          }
+        }
+        const scarceMat = new Uint8Array(47);
+        for (let m = 1; m < 47; m++) {
+          if (prob.materials[m] > 0 && usedMat[m] >= prob.materials[m] * 0.72) scarceMat[m] = 1;
+        }
+        const slotScarceMask = new Array(9);
+        const bottleneckSlots = [];
+        for (let i = 0; i < 9; i++) {
+          const r = curRec9[i];
+          const ml = matLen[r];
+          const base = r * 6;
+          const sSet = [];
+          for (let j = 0; j < ml; j++) {
+            const mId = matIds[base + j];
+            if (scarceMat[mId]) sSet.push(mId);
+          }
+          slotScarceMask[i] = sSet;
+          if (sSet.length > 0) bottleneckSlots.push(i);
+        }
+        if (bottleneckSlots.length >= 2) {
+          const pairs = [];
+          for (let a = 0; a < bottleneckSlots.length; a++) {
+            for (let b = a + 1; b < bottleneckSlots.length; b++) {
+              const s1 = bottleneckSlots[a], s2 = bottleneckSlots[b];
+              let share = false;
+              for (const m1 of slotScarceMask[s1]) {
+                if (slotScarceMask[s2].includes(m1)) { share = true; break; }
+              }
+              if (share) pairs.push([s1, s2]);
+            }
+          }
+          // Cap to top 8 bottleneck pairs (fast & high-impact: ~3ms per team!)
+          const maxPairs = Math.min(pairs.length, 8);
+          for (let pi = 0; pi < maxPairs; pi++) {
+            const [s1, s2] = pairs[pi];
+            const k1 = (s1 / 3) | 0, k2 = (s2 / 3) | 0;
+            const list1 = eqRanked[k1], list2 = eqRanked[k2];
+            const lim1 = Math.min(list1.length, 15), lim2 = Math.min(list2.length, 15);
+            const old1 = curRec9[s1], old2 = curRec9[s2];
+            inSet[old1] = 0; inSet[old2] = 0;
+            let bestR1 = -1, bestR2 = -1, bestSc = eqScore;
+            for (let i1 = 0; i1 < lim1; i1++) {
+              const r1 = list1[i1].r;
+              if (inSet[r1]) continue;
+              curRec9[s1] = r1;
+              for (let i2 = 0; i2 < lim2; i2++) {
+                const r2 = list2[i2].r;
+                if (r2 === r1 || inSet[r2]) continue;
+                curRec9[s2] = r2;
+                fillSelfLim(curRec9, extraLimPerChef);
+                if (!anyMatRed && selfLimBonus9[s1] === 0 && selfLimBonus9[s2] === 0 && !fastCanBeatTarget(eqProb, chefs9, curRec9, bestSc)) continue;
+                const sc2 = optimizeQuantities(eqProb, chefs9, curRec9, qTmp, 900, allowPartialQty, matReduceBySlot, selfLimBonus9);
+                if (sc2 > bestSc) { bestSc = sc2; bestR1 = r1; bestR2 = r2; }
+              }
+            }
+            if (bestR1 >= 0 && bestR2 >= 0) {
+              curRec9[s1] = bestR1; curRec9[s2] = bestR2;
+              inSet[bestR1] = 1; inSet[bestR2] = 1;
+              fillSelfLim(curRec9, extraLimPerChef);
+              eqScore = optimizeQuantities(eqProb, chefs9, curRec9, curQty9, 2500, allowPartialQty, matReduceBySlot, selfLimBonus9);
+              const re2 = bestAssign9To3Chefs(eqProb, 0, 1, 2, curRec9, curQty9);
+              if (re2 && re2.score > eqScore) {
+                curRec9.set(re2.recipes);
+                fillSelfLim(curRec9, extraLimPerChef);
+                const sRe = optimizeQuantities(eqProb, chefs9, curRec9, curQty9, 2500, allowPartialQty, matReduceBySlot, selfLimBonus9);
+                if (sRe > eqScore) eqScore = sRe;
+              }
+            } else {
+              curRec9[s1] = old1; curRec9[s2] = old2;
+              inSet[old1] = 1; inSet[old2] = 1;
+            }
+          }
+        }
         return eqScore;
       };
 
@@ -1826,7 +1897,7 @@ export class OptimizedGodInference {
                 ? (chefDisks[k].greenCnt > 0 ? [0, chefDisks[k].greenCnt] : [0, 1])
                 : Array.from({ length: maxX + 1 }, (_, xi) => xi);
               for (const x of xVals) {
-                const suitChoices = x === 0 ? [null] : (fastMode ? ['rank'] : ['rank', 'enhance']);
+                const suitChoices = x === 0 ? [null] : (fastMode && chefDisks[k].greenCnt === 0 ? ['rank'] : ['rank', 'enhance']);
                 for (const sChoice of suitChoices) {
                   if (x === curX[k] && sChoice === curSuit[k]) continue;
                   const testX = curX.slice(); testX[k] = x;
@@ -1965,10 +2036,10 @@ export class OptimizedGodInference {
     };
 
     // Candidate aura / PerRank / SameSkill / MaterialReduce / doubleEquip / Rank-BasicPrice chefs!
-    // (Exclude pure-tech/weak non-aura chefs; keep ALL true scoring aura & power chefs!)
     const specialChefs = [];
     for (let c = 0; c < C; c++) {
       const sc = specialCache[c];
+      if (!sc) continue;
       const ch = ownChefs[c];
       const hasUsefulAura = sc.partials.some(ef => !IGNORED_EFFECT_TYPES.has(ef.type) && ef.type !== 'Gold_Gain')
         || sc.nexts.length > 0
@@ -1981,35 +2052,17 @@ export class OptimizedGodInference {
       if (hasUsefulAura || sc.hasMatReduce || isPowerChef) specialChefs.push(c);
     }
 
-    let bestFull = null;
-    const testedTeams = new Set();
+    // Build contest-driven axis map & ranked expandChefs ONCE
+    const axisMap = {
+      Bake: [], Boil: [], Stirfry: [], Knife: [], Fry: [], Steam: [],
+      Salty: [], Sweet: [], Tasty: [], Spicy: [], Sour: [], Bitter: [],
+      Generic: [],
+    };
+    const axisWeight = {};
+    for (const k of Object.keys(axisMap)) axisWeight[k] = 0;
+    const chefPowerScore = new Float64Array(C);
 
-    const seedTeams = [
-      { chefs: baseBest.chefs, recipes: baseBest.recipes },
-      ...baseBest.elites.slice(0, 3),
-    ];
-
-    for (const s of seedTeams) {
-      const key = s.chefs.slice().sort((a, b) => a - b).join(',');
-      if (testedTeams.has(key)) continue;
-      testedTeams.add(key);
-      const res = evaluateFullTeam(s.chefs[0], s.chefs[1], s.chefs[2], s.recipes);
-      if (res && (!bestFull || res.grandTotal > bestFull.grandTotal)) bestFull = res;
-    }
-
-    if (enableFullAuras && bestFull) {
-      // Contest-Driven Aura-Archetype Synergy Seeding (breaks local-optimum traps like 卫青+黑小虎+葛丽叶!)
-      // Group aura chefs by technique/flavor/universal axis & directly seed top multi-aura cores!
-      const axisMap = {
-        Bake: [], Boil: [], Stirfry: [], Knife: [], Fry: [], Steam: [],
-        Salty: [], Sweet: [], Tasty: [], Spicy: [], Sour: [], Bitter: [],
-        Generic: [],
-      };
-      const chefPowerScore = new Float64Array(C);
-
-      // Estimate contest recipe weight per axis from top 80 recipes
-      const axisWeight = {};
-      for (const k of Object.keys(axisMap)) axisWeight[k] = 0;
+    if (anyCoupledSystem && enableFullAuras) {
       const topRecOrder = Array.from({ length: R }, (_, r) => {
         const rec = activeRecipes[r];
         const eff = calculator.recipeReward[rec.recipeId] || 0;
@@ -2047,7 +2100,6 @@ export class OptimizedGodInference {
             }
           }
           if (!matched) {
-            // Universal / Rarity / Rank / PerSkill / Material BasicPrice auras (露西, 小乔, 美乐蒂, 今珏, 跳跳, 舒婷, 李莱花...)
             axisMap.Generic.push({ c, str: strength });
             maxW += strength * totalAxisWeight * 1.4;
           }
@@ -2070,116 +2122,155 @@ export class OptimizedGodInference {
           .filter(x => { if (seen.has(x.c)) return false; seen.add(x.c); return true; })
           .map(x => x.c);
       }
+    }
 
-      // Keep ALL true high-value special chefs (never drop 露西/冬花/小乔/绛/美乐蒂/卫青/黑小虎/寻岚/雨荷/虹猫!)
-      const expandChefs = specialChefs
-        .slice()
-        .sort((a, b) => chefPowerScore[b] - chefPowerScore[a])
-        .slice(0, Math.min(specialChefs.length, 80));
+    // Expanded pool: keep up to 110 top scoring aura/power chefs (~100% coverage of all meaningful aura chefs!)
+    const expandChefs = specialChefs
+      .slice()
+      .sort((a, b) => chefPowerScore[b] - chefPowerScore[a])
+      .slice(0, Math.min(specialChefs.length, 110));
 
-      const screenPool = [bestFull];
-      const testSeedTeam = (c0, c1, c2, initRecs) => {
-        if (c0 === c1 || c0 === c2 || c1 === c2) return;
-        const hasNext = specialCache[c0].nexts.length > 0 || specialCache[c1].nexts.length > 0 || specialCache[c2].nexts.length > 0;
-        const key = hasNext ? `${c0}>${c1}>${c2}` : [c0, c1, c2].sort((a, b) => a - b).join(',');
-        if (testedTeams.has(key)) return;
-        testedTeams.add(key);
-        const res = evaluateFullTeam(c0, c1, c2, initRecs, true);
-        if (res) screenPool.push(res);
-      };
+    this._ctx = {
+      prob, ownChefs, activeRecipes, calculator, specialCache,
+      enableFullAuras, enableEquip, enableDiskAmber, enableCondiment, anyCoupledSystem,
+      allowPartialQty, beamWidth, maxGroupsKeep, lnsRounds,
+      specialChefs, expandChefs, axisMap, axisWeight,
+      evaluateFullTeam,
+    };
+    return this._ctx;
+  }
 
-      // Seed top synergy triples for ALL 6 technique axes & Top-3 flavor axes (costs only ~30ms!)
+  runStage0And1() {
+    const ctx = this.initContext();
+    if (!ctx) return null;
+    const { prob, beamWidth, maxGroupsKeep, allowPartialQty, lnsRounds, anyCoupledSystem } = ctx;
+    const elites = this._runStage0Beam(prob, { beamWidth, maxGroupsKeep, eliteKeep: 16 });
+    if (elites.length === 0) return null;
+    const baseBest = this._runStage1LNS(prob, elites, { allowPartialQty, lnsRounds });
+    return { baseBest, anyCoupledSystem };
+  }
+
+  getTeamKey(c0, c1, c2) {
+    const { specialCache } = this._ctx;
+    const hasNext = (specialCache[c0]?.nexts.length > 0)
+      || (specialCache[c1]?.nexts.length > 0)
+      || (specialCache[c2]?.nexts.length > 0);
+    return hasNext ? `${c0}>${c1}>${c2}` : [c0, c1, c2].sort((a, b) => a - b).join(',');
+  }
+
+  getArchetypeSeeds(baseBest, testedTeams) {
+    const ctx = this._ctx;
+    const { enableFullAuras, axisMap, axisWeight } = ctx;
+    const tasks = [];
+    const baseRecArr = Array.from(baseBest.recipes);
+
+    const pushTask = (c0, c1, c2, recs) => {
+      if (c0 === c1 || c0 === c2 || c1 === c2) return;
+      const key = this.getTeamKey(c0, c1, c2);
+      if (testedTeams.has(key)) return;
+      testedTeams.add(key);
+      tasks.push({ team: [c0, c1, c2], rec9: recs });
+    };
+
+    // Stage-0/1 elite seeds
+    pushTask(baseBest.chefs[0], baseBest.chefs[1], baseBest.chefs[2], baseRecArr);
+    for (const e of (baseBest.elites || []).slice(0, 4)) {
+      pushTask(e.chefs[0], e.chefs[1], e.chefs[2], Array.from(e.recipes));
+    }
+
+    if (enableFullAuras) {
       const techAxes = ['Bake', 'Boil', 'Stirfry', 'Knife', 'Fry', 'Steam'];
-      const flavAxes = ['Salty', 'Sweet', 'Tasty', 'Spicy', 'Sour', 'Bitter'].sort((a, b) => axisWeight[b] - axisWeight[a]).slice(0, 3);
+      const flavAxes = ['Salty', 'Sweet', 'Tasty', 'Spicy', 'Sour', 'Bitter']
+        .sort((a, b) => axisWeight[b] - axisWeight[a]).slice(0, 3);
       const topFlavChefs = flavAxes.flatMap(ax => axisMap[ax].slice(0, 2));
-      const topGenChefs = axisMap.Generic.slice(0, 8);
+      const topGenChefs = axisMap.Generic.slice(0, 10);
 
       for (const ax of techAxes) {
         const core = axisMap[ax].slice(0, 4);
         if (core.length >= 2) {
-          // Top-3 within same technique axis (e.g. 雨荷+虹猫+寻岚, 卫青+黑小虎+周瑜, 灵珠+黛马+泉映月)
-          if (core.length >= 3) testSeedTeam(core[0], core[1], core[2], bestFull.rec9);
-          // Core pair (core[0], core[1]) + best flavor/generic partner
-          const partners = [...core.slice(2, 4), ...topFlavChefs.slice(0, 3), ...topGenChefs.slice(0, 6)];
-          for (const p of partners) testSeedTeam(core[0], core[1], p, bestFull.rec9);
+          if (core.length >= 3) pushTask(core[0], core[1], core[2], baseRecArr);
+          const partners = [...core.slice(2, 4), ...topFlavChefs.slice(0, 3), ...topGenChefs.slice(0, 8)];
+          for (const p of partners) pushTask(core[0], core[1], p, baseRecArr);
         }
         if (core.length >= 1 && topFlavChefs.length >= 1) {
-          for (const g of topGenChefs.slice(0, 3)) testSeedTeam(core[0], topFlavChefs[0], g, bestFull.rec9);
+          for (const g of topGenChefs.slice(0, 4)) pushTask(core[0], topFlavChefs[0], g, baseRecArr);
         }
       }
-
-      const fastExpandTeam = (src) => {
-        const baseTeam = src.team.slice();
-        const baseRecs = src.rec9;
-        for (let pos = 0; pos < 3; pos++) {
-          for (let i = 0; i < expandChefs.length; i++) {
-            const ac = expandChefs[i];
-            if (ac === baseTeam[0] || ac === baseTeam[1] || ac === baseTeam[2]) continue;
-            const t = baseTeam.slice();
-            t[pos] = ac;
-            const hasNext = specialCache[ac].nexts.length > 0;
-            const orders = hasNext
-              ? [[ac, t[(pos + 1) % 3], t[(pos + 2) % 3]], [ac, t[(pos + 2) % 3], t[(pos + 1) % 3]]]
-              : [t];
-            for (const ord of orders) {
-              const key = hasNext ? ord.join('>') : ord.slice().sort((a, b) => a - b).join(',');
-              if (testedTeams.has(key)) continue;
-              testedTeams.add(key);
-              const res = evaluateFullTeam(ord[0], ord[1], ord[2], baseRecs, true);
-              if (res) screenPool.push(res);
-            }
+      // Also seed pure top-Generic / MaterialReduce + Flavor cores (e.g. 冬花 + 孔布明 + 露西/小乔)
+      if (topGenChefs.length >= 2 && topFlavChefs.length >= 1) {
+        for (let i = 0; i < Math.min(4, topGenChefs.length); i++) {
+          for (let j = i + 1; j < Math.min(6, topGenChefs.length); j++) {
+            pushTask(topGenChefs[i], topGenChefs[j], topFlavChefs[0], baseRecArr);
           }
         }
-      };
-
-      // Always include Stage-0 bestFull + Top-2 distinct archetype seeds for Beam Round 1!
-      screenPool.sort((a, b) => b.grandTotal - a.grandTotal);
-      const r1Seeds = [bestFull];
-      const r1Seen = new Set([bestFull.team.slice().sort((a, b) => a - b).join(',')]);
-      for (const s of screenPool) {
-        const k = s.team.slice().sort((a, b) => a - b).join(',');
-        if (!r1Seen.has(k)) { r1Seen.add(k); r1Seeds.push(s); if (r1Seeds.length >= 3) break; }
-      }
-      for (const s1 of r1Seeds) fastExpandTeam(s1);
-
-      // Round 2 from top-2 overall teams
-      screenPool.sort((a, b) => b.grandTotal - a.grandTotal);
-      const r2Seen = new Set(r1Seeds.map(s => s.team.slice().sort((a, b) => a - b).join(',')));
-      let r2Done = 0;
-      for (const s2 of screenPool) {
-        const k = s2.team.slice().sort((a, b) => a - b).join(',');
-        if (r2Seen.has(k)) continue;
-        r2Seen.add(k);
-        fastExpandTeam(s2);
-        if (++r2Done >= 2) break;
-      }
-
-      // Round 3 from #1 overall team (if not already expanded) -> reaches 100% brand-new 3-aura teams!
-      screenPool.sort((a, b) => b.grandTotal - a.grandTotal);
-      if (screenPool.length > 0) {
-        const k3 = screenPool[0].team.slice().sort((a, b) => a - b).join(',');
-        if (!r2Seen.has(k3)) fastExpandTeam(screenPool[0]);
-      }
-
-      // Deep full polish on Top-10 distinct screened teams!
-      screenPool.sort((a, b) => b.grandTotal - a.grandTotal);
-      const deepDone = new Set();
-      let deepCount = 0;
-      for (let i = 0; i < screenPool.length && deepCount < 10; i++) {
-        const cand = screenPool[i];
-        const key = cand.team.join(',');
-        if (deepDone.has(key)) continue;
-        deepDone.add(key);
-        deepCount++;
-        const fullRes = evaluateFullTeam(cand.team[0], cand.team[1], cand.team[2], cand.rec9, false);
-        if (fullRes && (!bestFull || fullRes.grandTotal > bestFull.grandTotal)) bestFull = fullRes;
       }
     }
+    return tasks;
+  }
 
-    const elapsedMs = +(nowMs() - tStart).toFixed(1);
-    if (!bestFull) return [this._formatBasicResult(prob, baseBest, elapsedMs)];
+  expandBatchFromSeeds(seedResults, testedTeams) {
+    const { expandChefs, specialCache } = this._ctx;
+    const tasks = [];
+    for (let s = 0; s < seedResults.length; s++) {
+      const src = seedResults[s];
+      const baseTeam = src.team;
+      const baseRecs = Array.from(src.rec9);
+      for (let pos = 0; pos < 3; pos++) {
+        for (let i = 0; i < expandChefs.length; i++) {
+          const ac = expandChefs[i];
+          if (ac === baseTeam[0] || ac === baseTeam[1] || ac === baseTeam[2]) continue;
+          const t = baseTeam.slice();
+          t[pos] = ac;
+          const hasNext = specialCache[ac].nexts.length > 0;
+          const orders = hasNext
+            ? [[ac, t[(pos + 1) % 3], t[(pos + 2) % 3]], [ac, t[(pos + 2) % 3], t[(pos + 1) % 3]]]
+            : [t];
+          for (const ord of orders) {
+            const key = hasNext ? ord.join('>') : ord.slice().sort((a, b) => a - b).join(',');
+            if (testedTeams.has(key)) continue;
+            testedTeams.add(key);
+            tasks.push({ team: ord, rec9: baseRecs });
+          }
+        }
+      }
+    }
+    return tasks;
+  }
 
-    // Format rich result compatible with App.vue
+  evaluateBatch(tasks, fastMode, onProgress = null) {
+    const { evaluateFullTeam } = this._ctx;
+    const out = [];
+    let localBest = 0;
+    let lastEmit = nowMs();
+    for (let i = 0; i < tasks.length; i++) {
+      const { team, rec9 } = tasks[i];
+      const res = evaluateFullTeam(team[0], team[1], team[2], Int32Array.from(rec9), fastMode);
+      if (res) {
+        if (res.grandTotal > localBest) localBest = res.grandTotal;
+        if (fastMode) {
+          out.push({ grandTotal: res.grandTotal, team: res.team, rec9: Array.from(res.rec9) });
+        } else {
+          out.push({
+            grandTotal: res.grandTotal,
+            team: res.team,
+            rec9: Array.from(res.rec9),
+            formatted: this.formatSingleFullResult(res, 0, 0, null),
+          });
+        }
+      }
+      if (onProgress) {
+        const now = nowMs();
+        if (now - lastEmit >= 150 || i === tasks.length - 1) {
+          lastEmit = now;
+          onProgress(i + 1, tasks.length, localBest);
+        }
+      }
+    }
+    return out;
+  }
+
+  formatSingleFullResult(bestFull, baseV3Score, elapsedMs, extraMeta = null) {
+    const { ownChefs, activeRecipes, calculator, enableFullAuras, enableEquip, enableDiskAmber, enableCondiment } = this._ctx;
     const chefsOut = bestFull.team.map((ci, k) => {
       const cObj = ownChefs[ci];
       const dr = bestFull.diskResults[k];
@@ -2215,19 +2306,110 @@ export class OptimizedGodInference {
       };
     });
 
-    return [{
+    return {
       chefs: chefsOut,
       score: bestFull.grandTotal,
       meta: {
         elapsedMs,
-        baseV3Score: baseBest.score,
+        baseV3Score,
         scoreAfterEquip: bestFull.scoreAfterEquip,
         scoreAfterDisk: bestFull.scoreAfterDisk,
         condimentGain: bestFull.condimentGain,
         diskGain: bestFull.scoreAfterDisk - bestFull.scoreAfterEquip,
         mode: { enableFullAuras, enableEquip, enableDiskAmber, enableCondiment },
+        ...(extraMeta || {}),
       },
-    }];
+    };
+  }
+
+  solve() {
+    const tStart = nowMs();
+    const ctx = this.initContext();
+    if (!ctx) return null;
+    const st01 = this.runStage0And1();
+    if (!st01) return null;
+    const { baseBest, anyCoupledSystem } = st01;
+
+    if (!anyCoupledSystem) {
+      const elapsedMs = +(nowMs() - tStart).toFixed(1);
+      return [this._formatBasicResult(ctx.prob, baseBest, elapsedMs)];
+    }
+
+    const testedTeams = new Set();
+    const screenPool = [];
+    let teamsScreened = 0;
+
+    // 1. Seed teams (Stage-0 elites + All 6 technique & flavor archetype cores)
+    const initTasks = this.getArchetypeSeeds(baseBest, testedTeams);
+    const initRes = this.evaluateBatch(initTasks, true);
+    teamsScreened += initTasks.length;
+    for (const r of initRes) screenPool.push(r);
+
+    // Ensure Stage-0 best is represented
+    const stage0Seed = screenPool[0] || { grandTotal: baseBest.score, team: baseBest.chefs, rec9: Array.from(baseBest.recipes) };
+
+    if (ctx.enableFullAuras && screenPool.length > 0) {
+      const expandedKeys = new Set();
+      const pickTopUnexpanded = (limit, forceIncludeFirst = null) => {
+        screenPool.sort((a, b) => b.grandTotal - a.grandTotal);
+        const picked = [];
+        if (forceIncludeFirst) {
+          const fk = forceIncludeFirst.team.slice().sort((a, b) => a - b).join(',');
+          if (!expandedKeys.has(fk)) { expandedKeys.add(fk); picked.push(forceIncludeFirst); }
+        }
+        for (const s of screenPool) {
+          if (picked.length >= limit) break;
+          const k = s.team.slice().sort((a, b) => a - b).join(',');
+          if (!expandedKeys.has(k)) { expandedKeys.add(k); picked.push(s); }
+        }
+        return picked;
+      };
+
+      // Round 1: Top-4 diverse seeds (Stage-0 + Top-3 archetype seeds)
+      const r1Tasks = this.expandBatchFromSeeds(pickTopUnexpanded(4, stage0Seed), testedTeams);
+      teamsScreened += r1Tasks.length;
+      for (const r of this.evaluateBatch(r1Tasks, true)) screenPool.push(r);
+
+      // Round 2: Top-3 new overall seeds
+      const r2Tasks = this.expandBatchFromSeeds(pickTopUnexpanded(3), testedTeams);
+      teamsScreened += r2Tasks.length;
+      for (const r of this.evaluateBatch(r2Tasks, true)) screenPool.push(r);
+
+      // Round 3: Top-2 new overall seeds
+      const r3Tasks = this.expandBatchFromSeeds(pickTopUnexpanded(2), testedTeams);
+      teamsScreened += r3Tasks.length;
+      for (const r of this.evaluateBatch(r3Tasks, true)) screenPool.push(r);
+    }
+
+    // Deep full polish (Exhaustive 3* equips + Multi-席丰陨 + 1-opt + Bottleneck 2-opt) on Top-20 distinct teams!
+    screenPool.sort((a, b) => b.grandTotal - a.grandTotal);
+    const deepTasks = [];
+    const deepDone = new Set();
+    const deepLimit = ctx.enableFullAuras ? 20 : 6;
+    for (let i = 0; i < screenPool.length && deepTasks.length < deepLimit; i++) {
+      const cand = screenPool[i];
+      const key = cand.team.join(',');
+      if (deepDone.has(key)) continue;
+      deepDone.add(key);
+      deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+    }
+
+    const deepResults = this.evaluateBatch(deepTasks, false);
+    let bestFormatted = null;
+    for (const r of deepResults) {
+      if (r.formatted && (!bestFormatted || r.formatted.score > bestFormatted.score)) {
+        bestFormatted = r.formatted;
+      }
+    }
+
+    const elapsedMs = +(nowMs() - tStart).toFixed(1);
+    if (!bestFormatted) return [this._formatBasicResult(ctx.prob, baseBest, elapsedMs)];
+    bestFormatted.meta.elapsedMs = elapsedMs;
+    bestFormatted.meta.baseV3Score = baseBest.score;
+    bestFormatted.meta.workersUsed = 1;
+    bestFormatted.meta.teamsScreened = teamsScreened;
+    bestFormatted.meta.deepPolished = deepTasks.length;
+    return [bestFormatted];
   }
 
   _runStage0Beam(prob, { beamWidth, maxGroupsKeep, eliteKeep }) {
