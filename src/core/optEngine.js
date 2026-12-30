@@ -2160,12 +2160,65 @@ export class OptimizedGodInference {
       }
     }
 
-    // Expanded pool: keep up to 110 (standard) or 100% of specialChefs (extreme WASM mode)
-    const expandMax = cfg.searchDepth === 'extreme' ? specialChefs.length : 110;
+    // Resolve search intensity tier: 0=极速(fast/standard), 1=均衡(balanced/extreme), 2=max
+    const searchTier = cfg.searchDepth === 'max'
+      ? 2
+      : (cfg.searchDepth === 'balanced' || cfg.searchDepth === 'extreme' ? 1 : 0);
+
+    // Top rule-specific Solo-DPS chefs (for max tier so non-aura high-multiplier carries can enter aura-core teams!)
+    const topSoloDpsChefs = [];
+    if (searchTier >= 2) {
+      const soloScores = [];
+      for (let c = 0; c < C; c++) {
+        let t0 = 0, t1 = 0, t2 = 0;
+        const pBase = c * R;
+        for (let r = 0; r < R; r++) {
+          const v = P[pBase + r] * maxLimit[r];
+          if (v > t0) { t2 = t1; t1 = t0; t0 = v; }
+          else if (v > t1) { t2 = t1; t1 = v; }
+          else if (v > t2) { t2 = v; }
+        }
+        soloScores.push({ c, sum: t0 + t1 + t2 });
+      }
+      soloScores.sort((a, b) => b.sum - a.sum);
+      for (let i = 0; i < Math.min(45, soloScores.length); i++) {
+        if (soloScores[i].sum > 0) topSoloDpsChefs.push(soloScores[i].c);
+      }
+    }
+
+    // Expanded pool: keep up to 110 (fast/standard), 100% of specialChefs (balanced/extreme),
+    // or 100% of specialChefs + Top-45 rule Solo-DPS carries (max)
+    const expandMax = searchTier >= 1 ? specialChefs.length : 110;
     const expandChefs = specialChefs
       .slice()
       .sort((a, b) => chefPowerScore[b] - chefPowerScore[a])
       .slice(0, Math.min(specialChefs.length, expandMax));
+    if (searchTier >= 2 && topSoloDpsChefs.length > 0) {
+      const inExpand = new Set(expandChefs);
+      for (let i = 0; i < topSoloDpsChefs.length; i++) {
+        const c = topSoloDpsChefs[i];
+        if (!inExpand.has(c)) {
+          inExpand.add(c);
+          expandChefs.push(c);
+        }
+      }
+    }
+
+    // Top-24 contest-weighted chefs for Systematic 2-Chef Synergy Matrix & 2-Chef Champion Swap (max tier)
+    const topPairCoreChefs = [];
+    if (searchTier >= 2) {
+      const seenCore = new Set();
+      const addCore = (c) => {
+        if (c === undefined || seenCore.has(c)) return;
+        seenCore.add(c);
+        topPairCoreChefs.push(c);
+      };
+      // Blend top aura/generic/material-reduce chefs + top solo-DPS carries
+      for (let i = 0; i < Math.min(18, expandChefs.length); i++) addCore(expandChefs[i]);
+      for (let i = 0; i < Math.min(10, topSoloDpsChefs.length); i++) addCore(topSoloDpsChefs[i]);
+      for (let i = 18; i < expandChefs.length && topPairCoreChefs.length < 24; i++) addCore(expandChefs[i]);
+      if (topPairCoreChefs.length > 24) topPairCoreChefs.length = 24;
+    }
 
     this._ctx = {
       prob, ownChefs, activeRecipes, calculator, specialCache,
@@ -2173,6 +2226,7 @@ export class OptimizedGodInference {
       amberCatalog, condimentData, diskMap,
       enableFullAuras, enableEquip, enableDiskAmber, enableCondiment, anyCoupledSystem,
       uniqueEquip, uniqueCondiment, allowPartialQty, beamWidth, maxGroupsKeep, lnsRounds,
+      searchTier, topSoloDpsChefs, topPairCoreChefs,
       specialChefs, expandChefs, axisMap, axisWeight,
       evaluateFullTeam,
     };
@@ -2189,6 +2243,82 @@ export class OptimizedGodInference {
     return { baseBest, anyCoupledSystem };
   }
 
+  getScanChefList(maxChefs = 240) {
+    const { ownChefs, specialCache, prob } = this._ctx;
+    const { C, R, P, maxLimit } = prob;
+    const soloRev = new Int32Array(C);
+    for (let c = 0; c < C; c++) {
+      let t0 = 0, t1 = 0, t2 = 0;
+      const base = c * R;
+      for (let r = 0; r < R; r++) {
+        const v = P[base + r] * maxLimit[r];
+        if (v > t0) { t2 = t1; t1 = t0; t0 = v; }
+        else if (v > t1) { t2 = t1; t1 = v; }
+        else if (v > t2) { t2 = v; }
+      }
+      soloRev[c] = t0 + t1 + t2;
+    }
+    const outgoing = [];
+    const soloOnly = [];
+    for (let c = 0; c < C; c++) {
+      const sc = specialCache[c];
+      const hasOut = sc && (
+        sc.partials.length > 0 || sc.nexts.length > 0 || sc.sameSkills.length > 0
+        || sc.perSkills.length > 0 || sc.perRanks.some(e => e.condition === 'Partial')
+        || sc.partialMatReduce.some(v => v > 0)
+      );
+      if (hasOut) outgoing.push(c);
+      else soloOnly.push(c);
+    }
+    outgoing.sort((a, b) => soloRev[b] - soloRev[a]);
+    soloOnly.sort((a, b) => soloRev[b] - soloRev[a]);
+    // Place outgoing-aura chefs FIRST so Rust inner loop hits Fast Path 1/2 maximally!
+    const combined = [...outgoing, ...soloOnly];
+    return combined.slice(0, Math.min(combined.length, maxChefs));
+  }
+
+  mergeExhaustiveScanSeeds(scanResults, baseBest, testedTeams, maxKeep = 1800) {
+    if (!scanResults || scanResults.length === 0) return [];
+    const baseRecArr = Array.from(baseBest.recipes);
+    scanResults.sort((a, b) => b.score - a.score);
+    const tasks = [];
+    const pairCounts = new Map();
+    const recordPairs = (team) => {
+      const s = team.slice().sort((a, b) => a - b);
+      for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+        pairCounts.set(pk, (pairCounts.get(pk) || 0) + 1);
+      }
+    };
+    const isDiverse = (team) => {
+      const s = team.slice().sort((a, b) => a - b);
+      for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+        if ((pairCounts.get(pk) || 0) >= 4) return false;
+      }
+      return true;
+    };
+
+    const pureQuota = Math.min(1100, maxKeep);
+    for (let i = 0; i < scanResults.length && tasks.length < pureQuota; i++) {
+      const [c0, c1, c2] = scanResults[i].team;
+      if (c0 === c1 || c0 === c2 || c1 === c2) continue;
+      const key = this.getTeamKey(c0, c1, c2);
+      if (testedTeams.has(key)) continue;
+      testedTeams.add(key);
+      recordPairs([c0, c1, c2]);
+      tasks.push({ team: [c0, c1, c2], rec9: baseRecArr });
+    }
+    for (let i = 0; i < scanResults.length && tasks.length < maxKeep; i++) {
+      const [c0, c1, c2] = scanResults[i].team;
+      if (c0 === c1 || c0 === c2 || c1 === c2) continue;
+      const key = this.getTeamKey(c0, c1, c2);
+      if (testedTeams.has(key) || !isDiverse([c0, c1, c2])) continue;
+      testedTeams.add(key);
+      recordPairs([c0, c1, c2]);
+      tasks.push({ team: [c0, c1, c2], rec9: baseRecArr });
+    }
+    return tasks;
+  }
+
   getTeamKey(c0, c1, c2) {
     const { specialCache } = this._ctx;
     const hasNext = (specialCache[c0]?.nexts.length > 0)
@@ -2199,7 +2329,8 @@ export class OptimizedGodInference {
 
   getArchetypeSeeds(baseBest, testedTeams) {
     const ctx = this._ctx;
-    const { enableFullAuras, axisMap, axisWeight } = ctx;
+    const { enableFullAuras, axisMap, axisWeight, searchTier, topSoloDpsChefs, topPairCoreChefs } = ctx;
+    const isMax = searchTier >= 2;
     const tasks = [];
     const baseRecArr = Array.from(baseBest.recipes);
 
@@ -2213,33 +2344,114 @@ export class OptimizedGodInference {
 
     // Stage-0/1 elite seeds
     pushTask(baseBest.chefs[0], baseBest.chefs[1], baseBest.chefs[2], baseRecArr);
-    for (const e of (baseBest.elites || []).slice(0, 4)) {
+    for (const e of (baseBest.elites || []).slice(0, isMax ? 12 : 4)) {
       pushTask(e.chefs[0], e.chefs[1], e.chefs[2], Array.from(e.recipes));
     }
 
     if (enableFullAuras) {
       const techAxes = ['Bake', 'Boil', 'Stirfry', 'Knife', 'Fry', 'Steam'];
       const flavAxes = ['Salty', 'Sweet', 'Tasty', 'Spicy', 'Sour', 'Bitter']
-        .sort((a, b) => axisWeight[b] - axisWeight[a]).slice(0, 3);
-      const topFlavChefs = flavAxes.flatMap(ax => axisMap[ax].slice(0, 2));
-      const topGenChefs = axisMap.Generic.slice(0, 10);
+        .sort((a, b) => axisWeight[b] - axisWeight[a]).slice(0, isMax ? 4 : 3);
+      const topFlavChefs = flavAxes.flatMap(ax => axisMap[ax].slice(0, isMax ? 3 : 2));
+      const topGenChefs = axisMap.Generic.slice(0, isMax ? 14 : 10);
+      const topSolo = isMax ? (topSoloDpsChefs || []).slice(0, 10) : [];
 
       for (const ax of techAxes) {
-        const core = axisMap[ax].slice(0, 4);
+        const core = axisMap[ax].slice(0, isMax ? 5 : 4);
         if (core.length >= 2) {
           if (core.length >= 3) pushTask(core[0], core[1], core[2], baseRecArr);
-          const partners = [...core.slice(2, 4), ...topFlavChefs.slice(0, 3), ...topGenChefs.slice(0, 8)];
+          const partners = [
+            ...core.slice(2, isMax ? 5 : 4),
+            ...topFlavChefs.slice(0, isMax ? 5 : 3),
+            ...topGenChefs.slice(0, isMax ? 10 : 8),
+            ...topSolo.slice(0, 4),
+          ];
           for (const p of partners) pushTask(core[0], core[1], p, baseRecArr);
         }
         if (core.length >= 1 && topFlavChefs.length >= 1) {
-          for (const g of topGenChefs.slice(0, 4)) pushTask(core[0], topFlavChefs[0], g, baseRecArr);
+          for (const g of topGenChefs.slice(0, isMax ? 6 : 4)) pushTask(core[0], topFlavChefs[0], g, baseRecArr);
         }
       }
       // Also seed pure top-Generic / MaterialReduce + Flavor cores (e.g. 冬花 + 孔布明 + 露西/小乔)
       if (topGenChefs.length >= 2 && topFlavChefs.length >= 1) {
-        for (let i = 0; i < Math.min(4, topGenChefs.length); i++) {
-          for (let j = i + 1; j < Math.min(6, topGenChefs.length); j++) {
+        const iLim = Math.min(isMax ? 6 : 4, topGenChefs.length);
+        const jLim = Math.min(isMax ? 8 : 6, topGenChefs.length);
+        for (let i = 0; i < iLim; i++) {
+          for (let j = i + 1; j < jLim; j++) {
             pushTask(topGenChefs[i], topGenChefs[j], topFlavChefs[0], baseRecArr);
+            if (isMax && topFlavChefs.length >= 2) {
+              pushTask(topGenChefs[i], topGenChefs[j], topFlavChefs[1], baseRecArr);
+            }
+          }
+        }
+      }
+      // Upgrade #4 (Part 1): Systematic 2-Chef Synergy Matrix in max mode!
+      // Covers ALL C(20, 2) = 190 top 2-chef pairs with Top-5 complementary 3rd partners so no 2-chef core is missed!
+      if (isMax && topPairCoreChefs && topPairCoreChefs.length >= 3) {
+        const pairPool = topPairCoreChefs.slice(0, 20);
+        const thirdPartners = [];
+        const addP = (c) => {
+          if (c !== undefined && !thirdPartners.includes(c)) thirdPartners.push(c);
+        };
+        for (const c of topGenChefs.slice(0, 4)) addP(c);
+        for (const c of topFlavChefs.slice(0, 2)) addP(c);
+        for (const c of topSolo.slice(0, 2)) addP(c);
+        const pLim = thirdPartners.slice(0, 6);
+        for (let i = 0; i < pairPool.length; i++) {
+          for (let j = i + 1; j < pairPool.length; j++) {
+            for (let p = 0; p < pLim.length; p++) {
+              pushTask(pairPool[i], pairPool[j], pLim[p], baseRecArr);
+            }
+          }
+        }
+      }
+    }
+    return tasks;
+  }
+
+  // Upgrade #4 (Part 2): 2-Chef Simultaneous Swap around Top Champions (max tier only!)
+  expandTwoChefNeighbors(champSeeds, testedTeams) {
+    const { topPairCoreChefs, specialCache } = this._ctx;
+    if (!topPairCoreChefs || topPairCoreChefs.length < 3) return [];
+    const pool = topPairCoreChefs.slice(0, 18);
+    const tasks = [];
+    const seenAnchors = new Set();
+
+    for (let s = 0; s < champSeeds.length; s++) {
+      const src = champSeeds[s];
+      const baseRecs = Array.from(src.rec9);
+      for (let pos = 0; pos < 3; pos++) {
+        const anchor = src.team[pos];
+        if (seenAnchors.has(anchor)) continue;
+        seenAnchors.add(anchor);
+        for (let i = 0; i < pool.length; i++) {
+          const c1 = pool[i];
+          if (c1 === anchor) continue;
+          for (let j = i + 1; j < pool.length; j++) {
+            const c2 = pool[j];
+            if (c2 === anchor) continue;
+            const t = [anchor, c1, c2];
+            const hasNext = specialCache[t[0]].nexts.length > 0
+              || specialCache[t[1]].nexts.length > 0
+              || specialCache[t[2]].nexts.length > 0;
+            let orders;
+            if (hasNext) {
+              const nextChefIdx = t.findIndex(ci => specialCache[ci].nexts.length > 0);
+              const nc = t[nextChefIdx];
+              const others = t.filter((_, idx) => idx !== nextChefIdx);
+              orders = [
+                [nc, others[0], others[1]],
+                [nc, others[1], others[0]],
+              ];
+            } else {
+              orders = [t];
+            }
+            for (const ord of orders) {
+              const key = hasNext ? ord.join('>') : ord.slice().sort((a, b) => a - b).join(',');
+              if (testedTeams.has(key)) continue;
+              testedTeams.add(key);
+              tasks.push({ team: ord, rec9: baseRecs });
+            }
           }
         }
       }

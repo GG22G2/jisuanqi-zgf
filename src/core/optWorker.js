@@ -5,6 +5,12 @@ let engine = null;
 let wasmBridge = null;
 let testedTeams = new Set();
 
+function resolveSearchTier(depth) {
+  if (depth === 'max') return 2;
+  if (depth === 'balanced' || depth === 'extreme') return 1;
+  return 0;
+}
+
 function hydrateOfficialData(raw) {
   const skillMap = new Map();
   const skills = raw.skills || [];
@@ -36,8 +42,8 @@ self.onmessage = async (event) => {
       if (ctx && msg.wasmBytes) {
         try {
           const bridge = await WasmSolverBridge.createFromBytes(msg.wasmBytes);
-          const deepSearchMode = msg.calConfig && msg.calConfig.searchDepth === 'extreme';
-          if (bridge.initFromEngine(engine, deepSearchMode)) {
+          const searchTier = resolveSearchTier(msg.calConfig && msg.calConfig.searchDepth);
+          if (bridge.initFromEngine(engine, searchTier)) {
             wasmBridge = bridge;
             backend = 'WASM·SIMD';
           }
@@ -94,7 +100,7 @@ self.onmessage = async (event) => {
           score: baseBest.score,
           chefs: baseBest.chefs,
           recipes: Array.from(baseBest.recipes),
-          elites: (baseBest.elites || []).slice(0, 4).map(e => ({
+          elites: (baseBest.elites || []).slice(0, 12).map(e => ({
             score: e.score,
             chefs: e.chefs,
             recipes: Array.from(e.recipes),
@@ -104,15 +110,38 @@ self.onmessage = async (event) => {
       return;
     }
 
+    if (type === 'getScanChefs') {
+      const chefList = engine.getScanChefList(msg.maxChefs || 240);
+      self.postMessage({ type: 'scanChefsDone', reqId, chefList });
+      return;
+    }
+
+    if (type === 'scanTriples') {
+      const results = wasmBridge
+        ? wasmBridge.scanTriplesRange(msg.chefList, msg.startI0, msg.endI0, msg.maxOut || 320)
+        : [];
+      self.postMessage({ type: 'scanDone', reqId, results });
+      return;
+    }
+
     if (type === 'planSeeds') {
       testedTeams = new Set();
-      const tasks = engine.getArchetypeSeeds(msg.baseBest, testedTeams);
-      self.postMessage({ type: 'planDone', reqId, tasks });
+      const exhaustTasks = (msg.scanResults && msg.scanResults.length > 0)
+        ? engine.mergeExhaustiveScanSeeds(msg.scanResults, msg.baseBest, testedTeams, msg.maxScanKeep || 1800)
+        : [];
+      const archTasks = engine.getArchetypeSeeds(msg.baseBest, testedTeams);
+      self.postMessage({ type: 'planDone', reqId, tasks: [...exhaustTasks, ...archTasks] });
       return;
     }
 
     if (type === 'planExpand') {
       const tasks = engine.expandBatchFromSeeds(msg.seeds, testedTeams);
+      self.postMessage({ type: 'planDone', reqId, tasks });
+      return;
+    }
+
+    if (type === 'planExpand2') {
+      const tasks = engine.expandTwoChefNeighbors(msg.seeds, testedTeams);
       self.postMessage({ type: 'planDone', reqId, tasks });
       return;
     }
@@ -137,9 +166,12 @@ self.onmessage = async (event) => {
           let localBest = 0;
           let lastEmit = performance.now();
           const tasks = msg.tasks || [];
+          const useUltra = !!msg.ultraMode;
           for (let i = 0; i < tasks.length; i++) {
             const t = tasks[i];
-            const r = wasmBridge.evalTeamDeep(t.team, t.rec9);
+            const r = useUltra
+              ? wasmBridge.evalTeamUltra(t.team, t.rec9)
+              : wasmBridge.evalTeamDeep(t.team, t.rec9);
             if (r) {
               if (r.grandTotal > localBest) localBest = r.grandTotal;
               results.push(r);

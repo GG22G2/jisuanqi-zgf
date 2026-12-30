@@ -1,9 +1,12 @@
 mod disk_cond;
+mod equip_exact;
 mod price;
 mod qty_bb;
 mod stage01;
 mod stage2;
+mod triple_scan;
 mod types;
+mod ultra;
 
 use std::cell::UnsafeCell;
 use std::slice;
@@ -154,7 +157,7 @@ pub extern "C" fn run_stage01(out_ptr: *mut i32) -> i32 {
         out[4 + i] = res.recipes[i] as i32;
         out[13 + i] = res.qty[i];
     }
-    let n_elites = res.elites.len().min(5);
+    let n_elites = res.elites.len().min(12);
     out[22] = n_elites as i32;
     let mut off = 23;
     for e in res.elites.iter().take(n_elites) {
@@ -255,7 +258,7 @@ pub extern "C" fn eval_team_deep(
     for i in 0..9 {
         rec9[i] = r9_raw[i] as usize;
     }
-    let mut best_ev = stage2::evaluate_full_team(st, c0 as usize, c1 as usize, c2 as usize, rec9, false);
+    let mut best_ev = stage2::evaluate_full_team_ex(st, c0 as usize, c1 as usize, c2 as usize, rec9, false, false);
     let t0 = c0 as usize;
     let t1 = c1 as usize;
     let t2 = c2 as usize;
@@ -276,7 +279,7 @@ pub extern "C" fn eval_team_deep(
             if cnt_next == 1 && st.chefs[p[2]].next_len > 0 {
                 continue;
             }
-            if let Some(cand) = stage2::evaluate_full_team(st, p[0], p[1], p[2], rec9, false) {
+            if let Some(cand) = stage2::evaluate_full_team_ex(st, p[0], p[1], p[2], rec9, false, false) {
                 if best_ev.as_ref().map_or(true, |b| cand.grand_total > b.grand_total) {
                     best_ev = Some(cand);
                 }
@@ -284,9 +287,30 @@ pub extern "C" fn eval_team_deep(
         }
     } else if st.cfg.deep_search_mode {
         // Multi-start reverse chef order breaks 1-opt/席丰陨 greedy slot-order bias!
-        if let Some(cand) = stage2::evaluate_full_team(st, t2, t1, t0, rec9, false) {
+        if let Some(cand) = stage2::evaluate_full_team_ex(st, t2, t1, t0, rec9, false, false) {
             if best_ev.as_ref().map_or(true, |b| cand.grand_total > b.grand_total) {
                 best_ev = Some(cand);
+            }
+        }
+    }
+    // In max mode, run Exact-Objective Final Polish ONCE on the winning seat ordering & recipes!
+    if st.cfg.max_search_mode {
+        if let Some(ref b) = best_ev {
+            if let Some(polished) = stage2::evaluate_full_team_ex(st, b.team[0], b.team[1], b.team[2], b.rec9, false, true) {
+                if polished.grand_total > b.grand_total {
+                    best_ev = Some(polished);
+                }
+            }
+        }
+    } else if st.cfg.enable_equip {
+        // In 极速 & 均衡 tiers: run exact full-462-equip + 3-chef joint unique matching + PerRank
+        // cross-chef polish ONCE on the winning seat ordering (~1-2ms per team, negligible overhead!)
+        if let Some(ref b) = best_ev {
+            let mut p_buf = vec![0i32; 3 * st.recipes.r_count];
+            if let Some(eq_ev) = equip_exact::optimize_equips_exact_joint(st, b, 2500, &mut p_buf) {
+                if eq_ev.grand_total > b.grand_total {
+                    best_ev = Some(eq_ev);
+                }
             }
         }
     }
@@ -294,6 +318,88 @@ pub extern "C" fn eval_team_deep(
         Some(e) => e,
         None => return 0,
     };
+    write_full_eval_out(&ev, out_ptr);
+    1
+}
+
+/// Stage 6 Ultra Global Optimizer export (max tier Top-24 champions!).
+/// Output buffer layout is identical to `eval_team_deep` (128 i32s).
+#[no_mangle]
+pub extern "C" fn eval_team_ultra(
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    recs9_ptr: *const u16,
+    out_ptr: *mut i32,
+) -> i32 {
+    let st = match unsafe { state_mut() } {
+        Some(s) => s,
+        None => return -1,
+    };
+    let r9_raw = unsafe { slice::from_raw_parts(recs9_ptr, 9) };
+    let mut rec9 = [0usize; 9];
+    for i in 0..9 {
+        rec9[i] = r9_raw[i] as usize;
+    }
+    let ev = match ultra::optimize_team_ultra(st, c0 as usize, c1 as usize, c2 as usize, rec9) {
+        Some(e) => e,
+        None => return 0,
+    };
+    write_full_eval_out(&ev, out_ptr);
+    1
+}
+
+/// Exhaustive C(N, 3) 3-Chef Synergy Scanner for a shard `i0 in start_i0..end_i0`.
+/// `chef_ids_ptr`: `chef_cnt` u16 chef indices.
+/// `out_ptr`: caller allocates `(max_out + chef_cnt) * 4` u32s -> `[score, c0, c1, c2]` per entry.
+/// Returns number of entries written.
+#[no_mangle]
+pub extern "C" fn scan_triples_range(
+    chef_ids_ptr: *const u16,
+    chef_cnt: u32,
+    start_i0: u32,
+    end_i0: u32,
+    max_out: u32,
+    out_ptr: *mut u32,
+) -> u32 {
+    let st = match unsafe { state_ref() } {
+        Some(s) => s,
+        None => return 0,
+    };
+    let n = chef_cnt as usize;
+    if n < 3 {
+        return 0;
+    }
+    let raw_ids = unsafe { slice::from_raw_parts(chef_ids_ptr, n) };
+    let mut chef_list = Vec::with_capacity(n);
+    for &id in raw_ids {
+        let idx = id as usize;
+        if idx < st.chefs.len() {
+            chef_list.push(idx);
+        }
+    }
+    let res = triple_scan::scan_triples_range(
+        st,
+        &chef_list,
+        start_i0 as usize,
+        end_i0 as usize,
+        max_out as usize,
+    );
+    let cap = (max_out as usize) + n;
+    let out = unsafe { slice::from_raw_parts_mut(out_ptr, cap * 4) };
+    let written = res.len().min(cap);
+    for i in 0..written {
+        let (sc, c0, c1, c2) = res[i];
+        let b = i * 4;
+        out[b] = sc as u32;
+        out[b + 1] = c0 as u32;
+        out[b + 2] = c1 as u32;
+        out[b + 3] = c2 as u32;
+    }
+    written as u32
+}
+
+fn write_full_eval_out(ev: &stage2::FullTeamEval, out_ptr: *mut i32) {
     let out = unsafe { slice::from_raw_parts_mut(out_ptr, 128) };
     out[0] = ev.grand_total;
     out[1] = ev.score_after_disk;
@@ -328,5 +434,4 @@ pub extern "C" fn eval_team_deep(
             }
         }
     }
-    1
 }

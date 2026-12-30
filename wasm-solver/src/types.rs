@@ -244,6 +244,14 @@ pub struct EquipData {
     pub in_compact: bool,
     pub in_fast: bool,
     pub modifies_tech: bool,
+    pub has_neg_tech: bool,
+    pub tech_op_mask: u8,
+    pub price_tech_mask: u8,
+    pub flavor_mask: u8,
+    pub tag_mask: u8,
+    pub rarity_mask: u8,
+    pub always_relevant: bool,
+    pub modifies_limit: bool,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -277,7 +285,8 @@ pub struct SolverConfig {
     pub beam_width: usize,
     pub max_groups_keep: usize,
     pub lns_rounds: usize,
-    pub deep_search_mode: bool, // true = enhanced extreme search (compactEquip in fast screen, wider 2-opt)
+    pub deep_search_mode: bool, // tier >= 1 (均衡/max): compactEquip in fast screen, wider 2-opt
+    pub max_search_mode: bool,  // tier >= 2 (max): exact-objective polish, all-pair 2-opt, multi-start
 }
 
 pub struct SolverState {
@@ -390,6 +399,7 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
         return Err(-1);
     }
     let flags = cur.read_u32();
+    let max_search_mode = (flags & 256) != 0;
     let cfg = SolverConfig {
         enable_full_auras: (flags & 1) != 0,
         enable_equip: (flags & 2) != 0,
@@ -398,7 +408,8 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
         unique_equip: (flags & 16) != 0,
         unique_condiment: (flags & 32) != 0,
         allow_partial_qty: (flags & 64) != 0,
-        deep_search_mode: (flags & 128) != 0,
+        deep_search_mode: max_search_mode || (flags & 128) != 0,
+        max_search_mode,
         beam_width: cur.read_u16() as usize,
         max_groups_keep: cur.read_u16() as usize,
         lns_rounds: cur.read_u16() as usize,
@@ -602,16 +613,85 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
         let ops_start = equip_ops.len() as u32;
         let ops_len = cur.read_u16();
         let mut modifies_tech = false;
+        let mut has_neg_tech = false;
+        let mut tech_op_mask = 0u8;
+        let mut price_tech_mask = 0u8;
+        let mut flavor_mask = 0u8;
+        let mut tag_mask = 0u8;
+        let mut rarity_mask = 0u8;
+        let mut always_relevant = false;
+        let mut modifies_limit = false;
         for _ in 0..ops_len {
             let op = cur.read_op();
-            if op.kind == OP_TECH_ADD || op.kind == OP_TECH_PCT {
-                modifies_tech = true;
+            let p = op.param;
+            match op.kind {
+                OP_TECH_ADD | OP_TECH_PCT => {
+                    modifies_tech = true;
+                    if op.raw_val < 0.0 {
+                        has_neg_tech = true;
+                    }
+                    if (0..6).contains(&p) {
+                        tech_op_mask |= 1u8 << (p as u8);
+                    }
+                }
+                OP_USE_TECH | OP_BASE_TECH => {
+                    if (0..6).contains(&p) {
+                        price_tech_mask |= 1u8 << (p as u8);
+                    }
+                }
+                OP_USE_FLAVOR | OP_BASE_FLAVOR => {
+                    if (0..6).contains(&p) {
+                        flavor_mask |= 1u8 << (p as u8);
+                    }
+                }
+                OP_USE_TAG | OP_BASE_TAG => {
+                    if (0..4).contains(&p) {
+                        tag_mask |= 1u8 << (p as u8);
+                    }
+                }
+                OP_RARITY_PCT => {
+                    if p == 0 {
+                        rarity_mask |= 0b0011_1110;
+                    } else if (1..=5).contains(&p) {
+                        rarity_mask |= 1u8 << (p as u8);
+                    }
+                }
+                OP_BASE_RARITY_PCT | OP_BASE_RARITY_ABS => {
+                    if (1..=5).contains(&p) {
+                        rarity_mask |= 1u8 << (p as u8);
+                    }
+                }
+                OP_SELF_MAX_LIMIT => {
+                    modifies_limit = true;
+                    if (1..=5).contains(&p) {
+                        rarity_mask |= 1u8 << (p as u8);
+                    }
+                }
+                _ => {
+                    always_relevant = true;
+                }
             }
             equip_ops.push(op);
         }
         if in_compact { compact_equip_indices.push(idx); }
         if in_fast { fast_equip_indices.push(idx); }
-        equips.push(EquipData { id, copies, ops_start, ops_len, in_compact, in_fast, modifies_tech });
+        equips.push(EquipData {
+            id,
+            copies,
+            ops_start,
+            ops_len,
+            in_compact,
+            in_fast,
+            modifies_tech,
+            has_neg_tech,
+            tech_op_mask,
+            price_tech_mask,
+            flavor_mask,
+            tag_mask,
+            rarity_mask,
+            always_relevant,
+            modifies_limit,
+        });
     }
 
     // Price Ambers

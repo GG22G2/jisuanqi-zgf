@@ -283,10 +283,11 @@ function compileJsEffectToOps(ef, tagMap, isConditionalAura = false) {
   return ops;
 }
 
-function encodeContextFromEngine(engine, deepSearchMode = true) {
+function encodeContextFromEngine(engine, searchTier = 1) {
   const ctx = engine.initContext();
   if (!ctx) return null;
 
+  const tier = typeof searchTier === 'number' ? searchTier : (searchTier ? 1 : 0);
   const {
     prob, ownChefs, activeRecipes, calculator, specialCache,
     nakedSkillEffects, equipProtos, compactEquipPool, fastEquipPool,
@@ -308,7 +309,8 @@ function encodeContextFromEngine(engine, deepSearchMode = true) {
     (uniqueEquip ? 16 : 0) |
     (uniqueCondiment ? 32 : 0) |
     (allowPartialQty ? 64 : 0) |
-    (deepSearchMode ? 128 : 0);
+    (tier >= 1 ? 128 : 0) |
+    (tier >= 2 ? 256 : 0);
   w.u32v(flags);
   w.u16v(beamWidth);
   w.u16v(maxGroupsKeep);
@@ -555,9 +557,9 @@ export class WasmSolverBridge {
     return WasmSolverBridge.createFromBytes(bytes);
   }
 
-  initFromEngine(engine, deepSearchMode = true) {
+  initFromEngine(engine, searchTier = 1) {
     this._engine = engine;
-    const encoded = encodeContextFromEngine(engine, deepSearchMode);
+    const encoded = encodeContextFromEngine(engine, searchTier);
     if (!encoded) return false;
     const { bytes, amberNames } = encoded;
     this.amberNames = amberNames;
@@ -684,7 +686,46 @@ export class WasmSolverBridge {
     for (let i = 0; i < 9; i++) rIn[i] = rec9[i];
     const ok = this.ex.eval_team_deep(team[0], team[1], team[2], this._deepRecPtr, this._deepOutPtr);
     if (ok !== 1) return null;
+    return this._decodeFullTeamOut();
+  }
 
+  evalTeamUltra(team, rec9) {
+    const rIn = new Uint16Array(this.ex.memory.buffer, this._deepRecPtr, 9);
+    for (let i = 0; i < 9; i++) rIn[i] = rec9[i];
+    const ok = this.ex.eval_team_ultra(team[0], team[1], team[2], this._deepRecPtr, this._deepOutPtr);
+    if (ok !== 1) return null;
+    return this._decodeFullTeamOut();
+  }
+
+  scanTriplesRange(chefList, startI0, endI0, maxOut = 320) {
+    const n = chefList.length;
+    if (n < 3 || startI0 >= endI0) return [];
+    const inBytes = n * 2;
+    const outCap = (maxOut + n) * 4;
+    const outBytes = outCap * 4;
+    const inPtr = this.ex.wasm_alloc(inBytes);
+    const outPtr = this.ex.wasm_alloc(outBytes);
+    try {
+      const inArr = new Uint16Array(this.ex.memory.buffer, inPtr, n);
+      for (let i = 0; i < n; i++) inArr[i] = chefList[i];
+      const written = this.ex.scan_triples_range(inPtr, n, startI0, endI0, maxOut, outPtr);
+      const outArr = new Uint32Array(this.ex.memory.buffer, outPtr, written * 4);
+      const res = new Array(written);
+      for (let i = 0; i < written; i++) {
+        const b = i * 4;
+        res[i] = {
+          score: outArr[b] | 0,
+          team: [outArr[b + 1], outArr[b + 2], outArr[b + 3]],
+        };
+      }
+      return res;
+    } finally {
+      this.ex.wasm_free(inPtr, inBytes);
+      this.ex.wasm_free(outPtr, outBytes);
+    }
+  }
+
+  _decodeFullTeamOut() {
     const out = new Int32Array(this.ex.memory.buffer, this._deepOutPtr, 128);
     const grandTotal = out[0];
     const scoreAfterDisk = out[1];

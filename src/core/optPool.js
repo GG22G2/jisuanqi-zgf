@@ -117,8 +117,14 @@ function toPlainConfig(cfg) {
     beamWidth: cfg.beamWidth || 240,
     maxGroupsKeep: cfg.maxGroupsKeep || 650,
     lnsRounds: cfg.lnsRounds || 4,
-    searchDepth: cfg.searchDepth || 'extreme',
+    searchDepth: cfg.searchDepth || 'balanced',
   };
+}
+
+function resolveSearchTier(depth) {
+  if (depth === 'max') return 2;
+  if (depth === 'balanced' || depth === 'extreme') return 1;
+  return 0;
 }
 
 export function cancelActiveSolve() {
@@ -250,10 +256,13 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
 
     const usingWasm = initResults.every(r => r && r.backend === 'WASM·SIMD');
     activeBackend = usingWasm ? 'WASM·SIMD' : 'JS';
-    const isExtreme = usingWasm && plainCfg.searchDepth === 'extreme';
+    const searchTier = resolveSearchTier(plainCfg.searchDepth);
+    const isMax = usingWasm && searchTier === 2;
+    const isBalanced = usingWasm && searchTier === 1;
+    const totalStages = isMax ? (plainCfg.enableFullAuras ? 6 : 5) : 4;
 
     // 2. Stage 0 + Stage 1 on Worker 0 (non-blocking UI!)
-    emitProgress(10, '阶段 1/4 · 基础排布搜索', `${activeBackend} 多目标 Beam + 280 划分 + LNS 求解...`, true);
+    emitProgress(4, `阶段 1/${totalStages} · 基础排布搜索`, `${activeBackend} 多目标 Beam + 280 划分 + LNS 求解...`, true);
     const st01 = await callWorker(workers[0], { type: 'stage01' });
     if (isCancelled()) return null;
     if (!st01 || !st01.ok) return null;
@@ -274,7 +283,7 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
     }
 
     // Helper: fan out a list of tasks across all workers with throttled progress aggregation
-    const runParallelEval = async (tasks, fastMode, pctStart, pctEnd, stageLabel) => {
+    const runParallelEval = async (tasks, fastMode, pctStart, pctEnd, stageLabel, ultraMode = false) => {
       if (!tasks || tasks.length === 0) return [];
       const total = tasks.length;
       const donePerWorker = new Int32Array(workerCount);
@@ -301,7 +310,7 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
         for (const r of merged) if (r.grandTotal > globalBestScore) globalBestScore = r.grandTotal;
         return merged;
       } else {
-        // Dynamic 1-task-at-a-time work-stealing queue for deep polish (balances uneven team runtimes!)
+        // Dynamic 1-task-at-a-time work-stealing queue for deep / ultra polish (balances uneven team runtimes!)
         let nextIdx = 0;
         let finished = 0;
         const merged = [];
@@ -309,7 +318,7 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
           while (!isCancelled()) {
             const idx = nextIdx++;
             if (idx >= total) break;
-            const msg = await callWorker(workers[wi], { type: 'evalBatch', tasks: [tasks[idx]], fastMode: false });
+            const msg = await callWorker(workers[wi], { type: 'evalBatch', tasks: [tasks[idx]], fastMode: false, ultraMode });
             if (isCancelled()) break;
             const resArr = msg.results || [];
             for (const r of resArr) {
@@ -318,7 +327,14 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
             }
             finished++;
             const pct = pctStart + (pctEnd - pctStart) * (finished / total);
-            emitProgress(pct, stageLabel, `${workerCount} 核 ${activeBackend} 深度精修（含双起点 2-opt）${finished}/${total} 组`, finished === total);
+            emitProgress(
+              pct,
+              stageLabel,
+              ultraMode
+                ? `${workerCount} 核 ${activeBackend} 终极冲榜精算（厨具原型+调料集群+ILS+精确280/2-opt）${finished}/${total} 组`
+                : `${workerCount} 核 ${activeBackend} 深度精修（含双起点 2-opt）${finished}/${total} 组`,
+              finished === total,
+            );
           }
         };
         await Promise.all(workers.map((_, wi) => runner(wi)));
@@ -326,50 +342,159 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
       }
     };
 
-    // 3. Archetype Synergy Seeding (Stage 2A)
-    emitProgress(20, '阶段 2/4 · 流派协同初筛', '生成 6 大技法与口味光环协同种子...', true);
-    const seedPlan = await callWorker(workers[0], { type: 'planSeeds', baseBest });
+    // 3. Exhaustive C(N,3) Full Chef-Space Scan (max tier!) + Archetype Synergy Seeding (Stage 2)
+    let scanResults = [];
+    if (isMax && plainCfg.enableFullAuras) {
+      const chefPlan = await callWorker(workers[0], { type: 'getScanChefs', maxChefs: 240 });
+      if (isCancelled()) return null;
+      const chefList = (chefPlan && chefPlan.chefList) || [];
+      const nScan = chefList.length;
+      if (nScan >= 3) {
+        const totalCombos = Math.floor((nScan * (nScan - 1) * (nScan - 2)) / 6);
+        emitProgress(
+          6,
+          `阶段 2/${totalStages} · 全量 C(${nScan},3) 厨师空间穷举`,
+          `${workerCount} 核 ${activeBackend} 穷举扫描全量 ${totalCombos.toLocaleString()} 组三厨组合...`,
+          true,
+        );
+        // Dynamic work-stealing over small i0 ranges (balances triangular loop sizes across all cores!)
+        const chunks = [];
+        const step = 4;
+        for (let s = 0; s < nScan - 2; s += step) {
+          chunks.push([s, Math.min(nScan - 2, s + step)]);
+        }
+        let nextC = 0;
+        let doneC = 0;
+        const mergedScan = [];
+        const scanRunner = async (wi) => {
+          while (!isCancelled()) {
+            const ci = nextC++;
+            if (ci >= chunks.length) break;
+            const [s0, e0] = chunks[ci];
+            const msg = await callWorker(workers[wi], {
+              type: 'scanTriples',
+              chefList,
+              startI0: s0,
+              endI0: e0,
+              maxOut: 260,
+            });
+            if (isCancelled()) break;
+            const arr = (msg && msg.results) || [];
+            for (let j = 0; j < arr.length; j++) mergedScan.push(arr[j]);
+            doneC++;
+            const pct = 6 + 9 * (doneC / chunks.length);
+            emitProgress(
+              pct,
+              `阶段 2/${totalStages} · 全量 C(${nScan},3) 厨师空间穷举`,
+              `${workerCount} 核 ${activeBackend} 已扫描 ${doneC}/${chunks.length} 片（总计 ${totalCombos.toLocaleString()} 组）`,
+              doneC === chunks.length,
+            );
+          }
+        };
+        await Promise.all(workers.map((_, wi) => scanRunner(wi)));
+        if (isCancelled()) return null;
+        scanResults = mergedScan;
+      }
+    }
+
+    emitProgress(isMax ? 15 : 16, `阶段 2/${totalStages} · 流派协同初筛`, isMax ? '合并全量 C(N,3) 顶级候选与流派种子进行精确初筛...' : '生成 6 大技法与口味光环协同种子...', true);
+    const seedPlan = await callWorker(workers[0], {
+      type: 'planSeeds',
+      baseBest,
+      scanResults,
+      maxScanKeep: 1800,
+    });
     if (isCancelled()) return null;
 
     const screenPool = [];
     let teamsScreened = 0;
     const initTasks = seedPlan.tasks || [];
     teamsScreened += initTasks.length;
-    const initRes = await runParallelEval(initTasks, true, 22, 30, '阶段 2/4 · 流派协同初筛');
+    const initRes = await runParallelEval(initTasks, true, isMax ? 16 : 18, isMax ? 24 : 25, `阶段 2/${totalStages} · 流派协同初筛`);
     if (isCancelled()) return null;
     for (const r of initRes) screenPool.push(r);
 
     const stage0Seed = screenPool[0] || { grandTotal: baseBest.score, team: baseBest.chefs, rec9: baseBest.recipes };
 
-    // 4. 3-Round Parallel Beam Expansion (Stage 2B)
+    // 4. Parallel Beam Expansion (Stage 2B: 3 rounds for 极速/均衡, 4 diversity-aware rounds for max!)
     if (plainCfg.enableFullAuras && screenPool.length > 0) {
       const expandedKeys = new Set();
-      const pickTopUnexpanded = (limit, forceIncludeFirst = null) => {
+      const pickTopUnexpanded = (limit, forceIncludeFirst = null, diverse = false) => {
         screenPool.sort((a, b) => b.grandTotal - a.grandTotal);
         const picked = [];
+        const pairCounts = new Map();
+        const recordPairs = (team) => {
+          const s = team.slice().sort((a, b) => a - b);
+          for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+            pairCounts.set(pk, (pairCounts.get(pk) || 0) + 1);
+          }
+        };
+        const sharesSaturatedPair = (team) => {
+          const s = team.slice().sort((a, b) => a - b);
+          for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+            if ((pairCounts.get(pk) || 0) >= 2) return true;
+          }
+          return false;
+        };
+
         if (forceIncludeFirst) {
           const fk = forceIncludeFirst.team.slice().sort((a, b) => a - b).join(',');
-          if (!expandedKeys.has(fk)) { expandedKeys.add(fk); picked.push(forceIncludeFirst); }
+          if (!expandedKeys.has(fk)) {
+            expandedKeys.add(fk);
+            picked.push(forceIncludeFirst);
+            recordPairs(forceIncludeFirst.team);
+          }
         }
+        const pureQuota = diverse ? Math.ceil(limit * 0.5) : limit;
         for (const s of screenPool) {
-          if (picked.length >= limit) break;
+          if (picked.length >= pureQuota) break;
           const k = s.team.slice().sort((a, b) => a - b).join(',');
-          if (!expandedKeys.has(k)) { expandedKeys.add(k); picked.push(s); }
+          if (!expandedKeys.has(k)) {
+            expandedKeys.add(k);
+            picked.push(s);
+            recordPairs(s.team);
+          }
+        }
+        if (diverse && picked.length < limit) {
+          for (const s of screenPool) {
+            if (picked.length >= limit) break;
+            const k = s.team.slice().sort((a, b) => a - b).join(',');
+            if (expandedKeys.has(k) || sharesSaturatedPair(s.team)) continue;
+            expandedKeys.add(k);
+            picked.push(s);
+            recordPairs(s.team);
+          }
+          for (const s of screenPool) {
+            if (picked.length >= limit) break;
+            const k = s.team.slice().sort((a, b) => a - b).join(',');
+            if (!expandedKeys.has(k)) {
+              expandedKeys.add(k);
+              picked.push(s);
+            }
+          }
         }
         return picked;
       };
 
-      const roundSpecs = isExtreme
+      const roundSpecs = isMax
         ? [
-            { label: '阶段 3/4 · 第 1 轮广域扩展', seeds: () => pickTopUnexpanded(6, stage0Seed), p0: 30, p1: 44 },
-            { label: '阶段 3/4 · 第 2 轮广域扩展', seeds: () => pickTopUnexpanded(4), p0: 44, p1: 54 },
-            { label: '阶段 3/4 · 第 3 轮广域扩展', seeds: () => pickTopUnexpanded(3), p0: 54, p1: 62 },
+            { label: `阶段 3/${totalStages} · 第 1 轮极限广域扩展`, seeds: () => pickTopUnexpanded(12, stage0Seed, true), p0: 24, p1: 31 },
+            { label: `阶段 3/${totalStages} · 第 2 轮极限广域扩展`, seeds: () => pickTopUnexpanded(10, null, true), p0: 31, p1: 37 },
+            { label: `阶段 3/${totalStages} · 第 3 轮极限广域扩展`, seeds: () => pickTopUnexpanded(8, null, true), p0: 37, p1: 42 },
+            { label: `阶段 3/${totalStages} · 第 4 轮极限广域扩展`, seeds: () => pickTopUnexpanded(6, null, true), p0: 42, p1: 46 },
+            { label: `阶段 3/${totalStages} · 第 5 轮极限广域扩展`, seeds: () => pickTopUnexpanded(4, null, true), p0: 46, p1: 49 },
           ]
-        : [
-            { label: '阶段 3/4 · 第 1 轮跨厨师扩展', seeds: () => pickTopUnexpanded(4, stage0Seed), p0: 30, p1: 44 },
-            { label: '阶段 3/4 · 第 2 轮跨厨师扩展', seeds: () => pickTopUnexpanded(3), p0: 44, p1: 54 },
-            { label: '阶段 3/4 · 第 3 轮跨厨师扩展', seeds: () => pickTopUnexpanded(2), p0: 54, p1: 62 },
-          ];
+        : isBalanced
+          ? [
+              { label: `阶段 3/${totalStages} · 第 1 轮广域扩展`, seeds: () => pickTopUnexpanded(6, stage0Seed), p0: 25, p1: 40 },
+              { label: `阶段 3/${totalStages} · 第 2 轮广域扩展`, seeds: () => pickTopUnexpanded(4), p0: 40, p1: 52 },
+              { label: `阶段 3/${totalStages} · 第 3 轮广域扩展`, seeds: () => pickTopUnexpanded(3), p0: 52, p1: 62 },
+            ]
+          : [
+              { label: `阶段 3/${totalStages} · 第 1 轮跨厨师扩展`, seeds: () => pickTopUnexpanded(4, stage0Seed), p0: 25, p1: 40 },
+              { label: `阶段 3/${totalStages} · 第 2 轮跨厨师扩展`, seeds: () => pickTopUnexpanded(3), p0: 40, p1: 52 },
+              { label: `阶段 3/${totalStages} · 第 3 轮跨厨师扩展`, seeds: () => pickTopUnexpanded(2), p0: 52, p1: 62 },
+            ];
 
       for (const rs of roundSpecs) {
         const chosen = rs.seeds();
@@ -384,23 +509,179 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
       }
     }
 
-    // 5. Dynamic Work-Stealing Deep Full Polish (Top-48 in WASM extreme, Top-20 in standard!)
+    // 5. Dynamic Work-Stealing Deep Full Polish (Top-300 in max, Top-48 in balanced, Top-20 in fast!)
     screenPool.sort((a, b) => b.grandTotal - a.grandTotal);
     const deepTasks = [];
     const deepDone = new Set();
-    const deepLimit = plainCfg.enableFullAuras ? (isExtreme ? 48 : 20) : (isExtreme ? 8 : 6);
-    for (let i = 0; i < screenPool.length && deepTasks.length < deepLimit; i++) {
-      const cand = screenPool[i];
-      // WASM eval_team_deep auto-tests all Next-aura seatings & reverse multi-start, so deduplicate by unordered team!
-      const key = usingWasm ? cand.team.slice().sort((a, b) => a - b).join(',') : cand.team.join(',');
-      if (deepDone.has(key)) continue;
-      deepDone.add(key);
-      deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+    const deepLimit = plainCfg.enableFullAuras
+      ? (isMax ? 300 : isBalanced ? 48 : 20)
+      : (isMax ? 24 : isBalanced ? 8 : 6);
+
+    if (isMax && plainCfg.enableFullAuras) {
+      // Reserve Top-180 purely by score + up to 120 diverse 2-chef-core teams from Top-1500
+      const pureDeep = Math.min(180, deepLimit);
+      const pairCounts = new Map();
+      const recordPairs = (team) => {
+        const s = team.slice().sort((a, b) => a - b);
+        for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+          pairCounts.set(pk, (pairCounts.get(pk) || 0) + 1);
+        }
+      };
+      const isDiverse = (team) => {
+        const s = team.slice().sort((a, b) => a - b);
+        for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+          if ((pairCounts.get(pk) || 0) >= 3) return false;
+        }
+        return true;
+      };
+      for (let i = 0; i < screenPool.length && deepTasks.length < pureDeep; i++) {
+        const cand = screenPool[i];
+        const key = cand.team.slice().sort((a, b) => a - b).join(',');
+        if (deepDone.has(key)) continue;
+        deepDone.add(key);
+        recordPairs(cand.team);
+        deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+      }
+      for (let i = 0; i < Math.min(screenPool.length, 1500) && deepTasks.length < deepLimit; i++) {
+        const cand = screenPool[i];
+        const key = cand.team.slice().sort((a, b) => a - b).join(',');
+        if (deepDone.has(key) || !isDiverse(cand.team)) continue;
+        deepDone.add(key);
+        recordPairs(cand.team);
+        deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+      }
+      for (let i = 0; i < screenPool.length && deepTasks.length < deepLimit; i++) {
+        const cand = screenPool[i];
+        const key = cand.team.slice().sort((a, b) => a - b).join(',');
+        if (deepDone.has(key)) continue;
+        deepDone.add(key);
+        deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+      }
+    } else {
+      for (let i = 0; i < screenPool.length && deepTasks.length < deepLimit; i++) {
+        const cand = screenPool[i];
+        const key = usingWasm ? cand.team.slice().sort((a, b) => a - b).join(',') : cand.team.join(',');
+        if (deepDone.has(key)) continue;
+        deepDone.add(key);
+        deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+      }
     }
 
-    emitProgress(63, `阶段 4/4 · Top-${deepTasks.length} 深度精修`, `${workerCount} 核 ${activeBackend} 精修（全3★厨具 + 多席丰陨 + 双起点 2-opt）...`, true);
-    const deepResults = await runParallelEval(deepTasks, false, 63, 99, `阶段 4/4 · Top-${deepTasks.length} 深度精修`);
+    const deepPctStart = isMax ? 50 : 63;
+    const deepPctEnd = isMax ? (plainCfg.enableFullAuras ? 68 : 72) : 99;
+    const deepLabel = `阶段 4/${totalStages} · Top-${deepTasks.length} ${isMax ? '极限' : '深度'}精修`;
+    emitProgress(
+      deepPctStart,
+      deepLabel,
+      isMax
+        ? `${workerCount} 核 ${activeBackend} 深度精修（含光环边际感知 + 精确目标心法/调料/厨具精修）...`
+        : `${workerCount} 核 ${activeBackend} 精修（全3★厨具 + 多席丰陨 + 双起点 2-opt）...`,
+      true,
+    );
+    const deepResults = await runParallelEval(deepTasks, false, deepPctStart, deepPctEnd, deepLabel);
     if (isCancelled()) return null;
+
+    let totalDeepPolished = deepTasks.length;
+
+    // 6. Stage 5 (max tier only): Champion 1-Chef + 2-Chef Simultaneous Neighbor Refinement!
+    if (isMax && plainCfg.enableFullAuras && deepResults.length > 0) {
+      deepResults.sort((a, b) => b.grandTotal - a.grandTotal);
+      const champSeeds8 = deepResults.slice(0, 8).map(r => ({ team: r.team, rec9: r.rec9 }));
+      const champSeeds4 = champSeeds8.slice(0, 4);
+      emitProgress(69, `阶段 5/${totalStages} · 冠军单/双厨邻域复核`, '围绕 Top-8 冠军穷举未测单厨与双厨同时替换邻域...', true);
+      const champPlan1 = await callWorker(workers[0], { type: 'planExpand', seeds: champSeeds8 });
+      if (isCancelled()) return null;
+      const champPlan2 = await callWorker(workers[0], { type: 'planExpand2', seeds: champSeeds4 });
+      if (isCancelled()) return null;
+      const champTasks = [...(champPlan1.tasks || []), ...(champPlan2.tasks || [])];
+      if (champTasks.length > 0) {
+        teamsScreened += champTasks.length;
+        const champScreen = await runParallelEval(champTasks, true, 69, 75, `阶段 5/${totalStages} · 冠军单/双厨邻域初筛`);
+        if (isCancelled()) return null;
+        champScreen.sort((a, b) => b.grandTotal - a.grandTotal);
+        const extraDeep = [];
+        for (let i = 0; i < champScreen.length && extraDeep.length < 48; i++) {
+          const cand = champScreen[i];
+          const key = cand.team.slice().sort((a, b) => a - b).join(',');
+          if (deepDone.has(key)) continue;
+          deepDone.add(key);
+          extraDeep.push({ team: cand.team, rec9: cand.rec9 });
+        }
+        if (extraDeep.length > 0) {
+          totalDeepPolished += extraDeep.length;
+          const extraRes = await runParallelEval(
+            extraDeep,
+            false,
+            75,
+            82,
+            `阶段 5/${totalStages} · 冠军邻域 Top-${extraDeep.length} 深度精修`,
+          );
+          if (isCancelled()) return null;
+          for (const r of extraRes) deepResults.push(r);
+        }
+      }
+    }
+
+    // 7. Stage 6 (max tier only): Top-48 Diversity-Reserved Ultra Global Polish!
+    if (isMax && deepResults.length > 0) {
+      deepResults.sort((a, b) => b.grandTotal - a.grandTotal);
+      const ultraLimit = plainCfg.enableFullAuras ? 48 : 12;
+      const ultraTasks = [];
+      const ultraSeen = new Set();
+      if (plainCfg.enableFullAuras) {
+        const pureUltra = 32;
+        const uPairCounts = new Map();
+        const recUP = (t) => {
+          const s = t.slice().sort((a, b) => a - b);
+          for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+            uPairCounts.set(pk, (uPairCounts.get(pk) || 0) + 1);
+          }
+        };
+        const isUDiv = (t) => {
+          const s = t.slice().sort((a, b) => a - b);
+          for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+            if ((uPairCounts.get(pk) || 0) >= 3) return false;
+          }
+          return true;
+        };
+        for (let i = 0; i < deepResults.length && ultraTasks.length < pureUltra; i++) {
+          const cand = deepResults[i];
+          const key = cand.team.slice().sort((a, b) => a - b).join(',');
+          if (ultraSeen.has(key)) continue;
+          ultraSeen.add(key);
+          recUP(cand.team);
+          ultraTasks.push({ team: cand.team, rec9: cand.rec9 });
+        }
+        for (let i = 0; i < Math.min(deepResults.length, 140) && ultraTasks.length < ultraLimit; i++) {
+          const cand = deepResults[i];
+          const key = cand.team.slice().sort((a, b) => a - b).join(',');
+          if (ultraSeen.has(key) || !isUDiv(cand.team)) continue;
+          ultraSeen.add(key);
+          recUP(cand.team);
+          ultraTasks.push({ team: cand.team, rec9: cand.rec9 });
+        }
+      }
+      for (let i = 0; i < deepResults.length && ultraTasks.length < ultraLimit; i++) {
+        const cand = deepResults[i];
+        const key = cand.team.slice().sort((a, b) => a - b).join(',');
+        if (ultraSeen.has(key)) continue;
+        ultraSeen.add(key);
+        ultraTasks.push({ team: cand.team, rec9: cand.rec9 });
+      }
+      if (ultraTasks.length > 0) {
+        const uPctStart = plainCfg.enableFullAuras ? 82 : 73;
+        const uLabel = `阶段 ${totalStages}/${totalStages} · Top-${ultraTasks.length} 终极冲榜精算`;
+        emitProgress(
+          uPctStart,
+          uLabel,
+          `${workerCount} 核 ${activeBackend} 终极精算（厨具原型 + 调料集群 + 14轮ILS + 全组合席丰陨 + 精确280/2-opt）...`,
+          true,
+        );
+        const ultraRes = await runParallelEval(ultraTasks, false, uPctStart, 99, uLabel, true);
+        if (isCancelled()) return null;
+        for (const r of ultraRes) deepResults.push(r);
+      }
+    }
 
     let bestFormatted = null;
     for (const r of deepResults) {
@@ -416,11 +697,11 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
     bestFormatted.meta.baseV3Score = baseBest.score;
     bestFormatted.meta.workersUsed = workerCount;
     bestFormatted.meta.teamsScreened = teamsScreened;
-    bestFormatted.meta.deepPolished = deepTasks.length;
+    bestFormatted.meta.deepPolished = totalDeepPolished;
     bestFormatted.meta.backend = activeBackend;
 
     globalBestScore = bestFormatted.score;
-    emitProgress(100, '计算完成', `${workerCount} 核 ${activeBackend} · 初筛 ${teamsScreened} 组 · 精修 ${deepTasks.length} 组 · 耗时 ${elapsedMs}ms`, true);
+    emitProgress(100, '计算完成', `${workerCount} 核 ${activeBackend} · 初筛 ${teamsScreened} 组 · 精修 ${totalDeepPolished} 组 · 耗时 ${elapsedMs}ms`, true);
     return [bestFormatted];
   } finally {
     if (runToken === activeRunToken) {

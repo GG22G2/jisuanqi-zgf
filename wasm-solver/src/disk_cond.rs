@@ -88,6 +88,7 @@ pub fn optimize_disk_for_single_chef(
     skill_ambers: &[SkillAmber],
     forced_suit: Option<u8>,
     extra_level_bonus: i16,
+    max_search: bool,
 ) -> Option<DiskResult> {
     let slot_len = slots.len().min(4);
     let mut slot_colors = [0u8; 4];
@@ -279,10 +280,46 @@ pub fn optimize_disk_for_single_chef(
                 }
                 if rw_len >= 2 {
                     let s1 = rw_slots[1];
-                    for a in 0..skill_ambers.len() {
-                        if let Some(r2) = score_with_skill_ambers(&[(s0, a), (s1, a)]) {
-                            if best_res.as_ref().map_or(true, |b| r2.total_score > b.total_score) {
-                                best_res = Some(r2);
+                    if max_search {
+                        let dish_tech_mask = recipes.skill_mask[recs3[0]]
+                            | recipes.skill_mask[recs3[1]]
+                            | recipes.skill_mask[recs3[2]];
+                        let mut rel = [0usize; 32];
+                        let mut rel_len = 0usize;
+                        for (a, sa) in skill_ambers.iter().enumerate() {
+                            if (sa.tech_mask & dish_tech_mask) != 0 && rel_len < 32 {
+                                rel[rel_len] = a;
+                                rel_len += 1;
+                            }
+                        }
+                        for ia in 0..rel_len {
+                            let a = rel[ia];
+                            for ib in ia..rel_len {
+                                let b = rel[ib];
+                                if let Some(r2) = score_with_skill_ambers(&[(s0, a), (s1, b)]) {
+                                    if best_res.as_ref().map_or(true, |br| r2.total_score > br.total_score) {
+                                        best_res = Some(r2);
+                                    }
+                                }
+                            }
+                        }
+                        if rw_len >= 3 && best_res.as_ref().map_or(true, |br| br.any_sub_max_rank) {
+                            let s2 = rw_slots[2];
+                            for ia in 0..rel_len {
+                                let a = rel[ia];
+                                if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, a), (s2, a)]) {
+                                    if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
+                                        best_res = Some(r3);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for a in 0..skill_ambers.len() {
+                            if let Some(r2) = score_with_skill_ambers(&[(s0, a), (s1, a)]) {
+                                if best_res.as_ref().map_or(true, |b| r2.total_score > b.total_score) {
+                                    best_res = Some(r2);
+                                }
                             }
                         }
                     }

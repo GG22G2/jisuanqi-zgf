@@ -78,11 +78,16 @@ fn eval_base_price(state: &SolverState, c: usize, r: usize, q: i32) -> i32 {
 }
 
 pub fn run_stage0_and_1(state: &SolverState) -> Option<Stage01Result> {
-    let elites = run_stage0_beam(state, state.cfg.beam_width, state.cfg.max_groups_keep, 16);
+    let max_s = state.cfg.max_search_mode;
+    let bw = if max_s { state.cfg.beam_width.max(480) } else { state.cfg.beam_width };
+    let mg = if max_s { state.cfg.max_groups_keep.max(1400) } else { state.cfg.max_groups_keep };
+    let lns = if max_s { state.cfg.lns_rounds.max(8) } else { state.cfg.lns_rounds };
+    let elite_keep = if max_s { 32 } else { 16 };
+    let elites = run_stage0_beam(state, bw, mg, elite_keep);
     if elites.is_empty() {
         return None;
     }
-    Some(run_stage1_lns(state, &elites, state.cfg.allow_partial_qty, state.cfg.lns_rounds))
+    Some(run_stage1_lns(state, &elites, state.cfg.allow_partial_qty, lns))
 }
 
 fn run_stage0_beam(
@@ -120,10 +125,11 @@ fn run_stage0_beam(
         rec_scarce_eff[r] = if sc > 0.0 { (best_sp as f64) / sc } else { best_sp as f64 };
     }
 
-    let mut cand_set = FxHashSet::with_capacity_and_hasher(256, Default::default());
+    let max_s = state.cfg.max_search_mode;
+    let mut cand_set = FxHashSet::with_capacity_and_hasher(320, Default::default());
     let mut by_total: Vec<usize> = (0..r_cnt).collect();
     by_total.sort_unstable_by(|&a, &b| rec_max_total[b].cmp(&rec_max_total[a]));
-    for &r in by_total.iter().take(150) {
+    for &r in by_total.iter().take(if max_s { 200 } else { 150 }) {
         cand_set.insert(r);
     }
 
@@ -133,7 +139,7 @@ fn run_stage0_beam(
             .partial_cmp(&rec_scarce_eff[a])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    for &r in by_scarce.iter().take(50) {
+    for &r in by_scarce.iter().take(if max_s { 70 } else { 50 }) {
         cand_set.insert(r);
     }
 
@@ -161,13 +167,15 @@ fn run_stage0_beam(
         .collect();
     chef_best.sort_unstable_by(|a, b| b.1.cmp(&a.1));
 
-    for &(c, _) in chef_best.iter().take(28.min(c_cnt)) {
+    let top_chef_take = if max_s { 36 } else { 28 };
+    let top_rec_per_chef = if max_s { 15 } else { 12 };
+    for &(c, _) in chef_best.iter().take(top_chef_take.min(c_cnt)) {
         let base = c * r_cnt;
         let mut top_r: Vec<usize> = (0..r_cnt).filter(|&r| p_mat[base + r] > 0).collect();
         top_r.sort_unstable_by(|&a, &b| {
             (p_mat[base + b] * recipes.max_limit[b]).cmp(&(p_mat[base + a] * recipes.max_limit[a]))
         });
-        for &r in top_r.iter().take(12) {
+        for &r in top_r.iter().take(top_rec_per_chef) {
             cand_set.insert(r);
         }
     }
@@ -207,10 +215,11 @@ fn run_stage0_beam(
     let mut all_final_keys: FxHashSet<[u32; 9]> = FxHashSet::with_capacity_and_hasher(4096, Default::default());
     let mut beam_final_lists: Vec<Vec<FinalGroup>> = Vec::with_capacity(3);
 
+    let bk = if max_s { 7usize } else { 6usize };
     let beam_specs = [
-        (beam_width, 6usize, 0.0f64),
-        ((beam_width * 55) / 100, 6usize, 0.35f64),
-        ((beam_width * 40) / 100, 6usize, 0.90f64),
+        (beam_width, bk, 0.0f64),
+        ((beam_width * 55) / 100, bk, 0.35f64),
+        ((beam_width * 40) / 100, bk, 0.90f64),
     ];
 
     for &(width, branch_k, scarce_w) in &beam_specs {
@@ -704,8 +713,9 @@ fn run_stage1_lns(
         polished_seeds.push(e.clone());
     }
 
+    let max_s = state.cfg.max_search_mode;
     polished_seeds.sort_unstable_by(|a, b| b.score.cmp(&a.score));
-    let top_n = polished_seeds.len().min(5);
+    let top_n = polished_seeds.len().min(if max_s { 12 } else { 5 });
     let mut top_seeds: Vec<EliteEntry> = polished_seeds[..top_n].to_vec();
 
     let mut in_set = vec![false; r_cnt];
@@ -729,7 +739,7 @@ fn run_stage1_lns(
             for slot in 0..9 {
                 let list = &chef_ranked[cur_chefs[slot / 3]];
                 let old_r = cur_recs[slot];
-                let lim = list.len().min(100);
+                let lim = list.len().min(if max_s { 130 } else { 100 });
                 let mut best_r: Option<usize> = None;
                 let mut best_sc = cur_score;
                 let chefs9 = [
@@ -883,7 +893,7 @@ fn run_stage1_lns(
             &chefs9,
             &best_recipes,
             &mut tmp_qty9,
-            30000,
+            if max_s { 50000 } else { 30000 },
             allow_partial,
             None,
             None,

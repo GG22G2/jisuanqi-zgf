@@ -1,6 +1,6 @@
 use crate::disk_cond::{
     optimize_disk_for_single_chef, solve_condiments_1_per_chef, DiskResult, AMBER_ID_XIFENG,
-    SUIT_ENHANCE, SUIT_RANK,
+    SUIT_ALL_SKILL, SUIT_ENHANCE, SUIT_RANK,
 };
 use crate::price::{
     cal_full_proxy_single_price_fast, cal_full_proxy_with_ratio, cal_price_and_base_fast,
@@ -28,14 +28,14 @@ pub struct FullTeamEval {
 }
 
 #[derive(Copy, Clone)]
-struct EquipPick {
-    id: i32,
-    copies: i16,
-    score: i32,
-    se: SkillEffect,
+pub(crate) struct EquipPick {
+    pub(crate) id: i32,
+    pub(crate) copies: i16,
+    pub(crate) score: i32,
+    pub(crate) se: SkillEffect,
 }
 
-fn build_coupled_ses(
+pub(crate) fn build_coupled_ses(
     state: &SolverState,
     team: [usize; 3],
     per_rank_stacks: [i32; 3],
@@ -118,7 +118,7 @@ fn build_coupled_ses(
 }
 
 #[inline(always)]
-fn apply_equip_ops(state: &SolverState, base_se: &SkillEffect, chef: &ChefData, eq_idx: usize) -> SkillEffect {
+pub(crate) fn apply_equip_ops(state: &SolverState, base_se: &SkillEffect, chef: &ChefData, eq_idx: usize) -> SkillEffect {
     let mut se = *base_se;
     let eq = &state.equips[eq_idx];
     let s = eq.ops_start as usize;
@@ -133,7 +133,7 @@ fn apply_equip_ops(state: &SolverState, base_se: &SkillEffect, chef: &ChefData, 
     se
 }
 
-fn pick_equips(
+pub(crate) fn pick_equips(
     state: &SolverState,
     chefs3: [&ChefData; 3],
     coupled_ses: &[SkillEffect; 3],
@@ -291,7 +291,7 @@ fn pick_equips(
 }
 
 #[inline(always)]
-fn fill_self_lim(
+pub(crate) fn fill_self_lim(
     recipes: &RecipeSoA,
     coupled_ses: &[SkillEffect; 3],
     rec9: &[usize; 9],
@@ -318,6 +318,18 @@ pub fn evaluate_full_team(
     init_rec9: [usize; 9],
     fast_mode: bool,
 ) -> Option<FullTeamEval> {
+    evaluate_full_team_ex(state, c0, c1, c2, init_rec9, fast_mode, false)
+}
+
+pub fn evaluate_full_team_ex(
+    state: &mut SolverState,
+    c0: usize,
+    c1: usize,
+    c2: usize,
+    init_rec9: [usize; 9],
+    fast_mode: bool,
+    run_exact_polish: bool,
+) -> Option<FullTeamEval> {
     let team = [c0, c1, c2];
     let r_cnt = state.recipes.r_count;
     let enable_full_auras = state.cfg.enable_full_auras;
@@ -325,6 +337,7 @@ pub fn evaluate_full_team(
     let enable_cond = state.cfg.enable_condiment;
     let allow_partial = state.cfg.allow_partial_qty;
     let deep_search = state.cfg.deep_search_mode;
+    let max_search = state.cfg.max_search_mode;
 
     let has_any_cond_aura =
         state.chefs[c0].has_cond_aura || state.chefs[c1].has_cond_aura || state.chefs[c2].has_cond_aura;
@@ -411,10 +424,11 @@ pub fn evaluate_full_team(
     let mut qty9 = [0i32; 9];
     let mut self_lim_bonus9 = [0i32; 9];
 
-    // Helper: construct fresh 9 recipes tailored to teamP
+    // Helper: construct fresh 9 recipes tailored to teamP (optionally scarcity-weighted!)
     let construct_9 = |p_mat: &[i32],
                        ses: &[SkillEffect; 3],
                        x_bon: Option<[i32; 3]>,
+                       scarce_w: f64,
                        used_r: &mut [u8]|
      -> Option<[usize; 9]> {
         let recipes = &state.recipes;
@@ -423,7 +437,7 @@ pub fn evaluate_full_team(
         let mut slot_cnt = [0usize; 3];
         let mut out = [0usize; 9];
 
-        // Top 70 recipes per chef slot
+        let top_cap = if max_search { 90usize } else { 70usize };
         let mut top_lists: [Vec<(usize, i32)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for k in 0..3 {
             let xb = x_bon.map_or(0, |x| x[k]);
@@ -436,16 +450,16 @@ pub fn evaluate_full_team(
                 let est_lim = (recipes.base_cap[r] + xb + ses[k].self_max_limit[rar] as i32).min(60);
                 arr.push((r, sp * est_lim));
             }
-            if arr.len() > 70 {
-                arr.select_nth_unstable_by(70, |a, b| b.1.cmp(&a.1));
-                arr.truncate(70);
+            if arr.len() > top_cap {
+                arr.select_nth_unstable_by(top_cap, |a, b| b.1.cmp(&a.1));
+                arr.truncate(top_cap);
             }
             arr.sort_unstable_by(|a, b| b.1.cmp(&a.1));
             top_lists[k] = arr;
         }
 
         for _step in 0..9 {
-            let mut best_val = -1i32;
+            let mut best_rank = -1.0f64;
             let mut b_k = 0usize;
             let mut b_r: Option<usize> = None;
             let mut b_q = 0i32;
@@ -476,9 +490,24 @@ pub fn evaluate_full_team(
                         }
                     }
                     if q <= 0 { continue; }
-                    let v = p_mat[row_off + r] * q;
-                    if v > best_val {
-                        best_val = v;
+                    let v = (p_mat[row_off + r] * q) as f64;
+                    let rk = if scarce_w > 0.0 {
+                        let mut dyn_cost = 0.0f64;
+                        for j in 0..ml {
+                            let mid = mids[j] as usize;
+                            let mq = if any_mat_red && red[mid] > 0 {
+                                (mqs[j] as i32 - red[mid] as i32).max(1)
+                            } else {
+                                mqs[j] as i32
+                            };
+                            dyn_cost += ((mq * q) as f64) / (rem_mat[mid].max(1) as f64);
+                        }
+                        v / (1.0 + scarce_w * dyn_cost)
+                    } else {
+                        v
+                    };
+                    if rk > best_rank {
+                        best_rank = rk;
                         b_k = k;
                         b_r = Some(r);
                         b_q = q;
@@ -505,7 +534,13 @@ pub fn evaluate_full_team(
         Some(out)
     };
 
-    let q_nodes = if fast_mode { 450 } else { 2000 };
+    let q_nodes = if fast_mode {
+        if max_search { 750 } else { 450 }
+    } else if max_search {
+        3500
+    } else {
+        2000
+    };
     let eff_tech_coupled = [
         EffectiveChefTech::from(&state.chefs[c0], &coupled_ses[0]),
         EffectiveChefTech::from(&state.chefs[c1], &coupled_ses[1]),
@@ -567,60 +602,101 @@ pub fn evaluate_full_team(
         }
     }
 
-    // Borrow split: clone teamP? No, just use a temporary used_r!
+    // Borrow split: use a temporary used_r
     let mut used_r_tmp = vec![0u8; r_cnt];
-    if let Some(fresh_rec) = construct_9(&state.scratch_team_p, &coupled_ses, None, &mut used_r_tmp) {
-        let mut q_fresh = [0i32; 9];
-        fill_self_lim(&state.recipes, &coupled_ses, &fresh_rec, None, &mut self_lim_bonus9);
-        let sc_fresh = optimize_quantities(
-            &state.recipes,
-            &state.materials,
-            &state.scratch_team_p,
-            &count_dep3,
-            &chefs9,
-            &fresh_rec,
-            &mut q_fresh,
-            q_nodes,
-            allow_partial,
-            mat_red_opt,
-            Some(&self_lim_bonus9),
-            |k, r, q| eval_team_p(k, r, q, &state.scratch_team_p),
-        );
-        if sc_fresh > sc {
-            sc = sc_fresh;
-            rec9 = fresh_rec;
-            qty9 = q_fresh;
+    let mut alt_scarce_start: Option<([usize; 9], [i32; 9])> = None;
+    if !run_exact_polish {
+        if let Some(fresh_rec) = construct_9(&state.scratch_team_p, &coupled_ses, None, 0.0, &mut used_r_tmp) {
+            let mut q_fresh = [0i32; 9];
+            fill_self_lim(&state.recipes, &coupled_ses, &fresh_rec, None, &mut self_lim_bonus9);
+            let sc_fresh = optimize_quantities(
+                &state.recipes,
+                &state.materials,
+                &state.scratch_team_p,
+                &count_dep3,
+                &chefs9,
+                &fresh_rec,
+                &mut q_fresh,
+                q_nodes,
+                allow_partial,
+                mat_red_opt,
+                Some(&self_lim_bonus9),
+                |k, r, q| eval_team_p(k, r, q, &state.scratch_team_p),
+            );
+            if sc_fresh > sc {
+                sc = sc_fresh;
+                rec9 = fresh_rec;
+                qty9 = q_fresh;
+            }
         }
-    }
 
-    if enable_disk && !fast_mode {
-        let x_hint = [
-            if disk_green_cnt[0] > 0 { disk_green_cnt[0] as i32 * disk_max_lv[0] as i32 } else { 0 },
-            if disk_green_cnt[1] > 0 { disk_green_cnt[1] as i32 * disk_max_lv[1] as i32 } else { 0 },
-            if disk_green_cnt[2] > 0 { disk_green_cnt[2] as i32 * disk_max_lv[2] as i32 } else { 0 },
-        ];
-        if x_hint[0] + x_hint[1] + x_hint[2] > 0 {
-            if let Some(fresh_x) = construct_9(&state.scratch_team_p, &coupled_ses, Some(x_hint), &mut used_r_tmp) {
-                let mut q_fx = [0i32; 9];
-                fill_self_lim(&state.recipes, &coupled_ses, &fresh_x, Some(x_hint), &mut self_lim_bonus9);
-                let sc_fx = optimize_quantities(
-                    &state.recipes,
-                    &state.materials,
-                    &state.scratch_team_p,
-                    &count_dep3,
-                    &chefs9,
-                    &fresh_x,
-                    &mut q_fx,
-                    1500,
-                    allow_partial,
-                    mat_red_opt,
-                    Some(&self_lim_bonus9),
-                    |k, r, q| eval_team_p(k, r, q, &state.scratch_team_p),
-                );
-                if (sc_fx as f64) > (sc as f64) * 1.03 {
-                    sc = sc_fx;
-                    rec9 = fresh_x;
-                    qty9 = q_fx;
+        // In max mode, also construct scarcity-aware initial 9-dish portfolios!
+        if max_search {
+            let sw_list: &[f64] = if fast_mode { &[0.55] } else { &[0.45, 1.0] };
+            let mut best_sw_sc = 0i32;
+            for &sw in sw_list {
+                if let Some(sw_rec) = construct_9(&state.scratch_team_p, &coupled_ses, None, sw, &mut used_r_tmp) {
+                    let mut q_sw = [0i32; 9];
+                    fill_self_lim(&state.recipes, &coupled_ses, &sw_rec, None, &mut self_lim_bonus9);
+                    let sc_sw = optimize_quantities(
+                        &state.recipes,
+                        &state.materials,
+                        &state.scratch_team_p,
+                        &count_dep3,
+                        &chefs9,
+                        &sw_rec,
+                        &mut q_sw,
+                        q_nodes,
+                        allow_partial,
+                        mat_red_opt,
+                        Some(&self_lim_bonus9),
+                        |k, r, q| eval_team_p(k, r, q, &state.scratch_team_p),
+                    );
+                    if sc_sw > sc {
+                        if !fast_mode && sc > 0 && rec9 != sw_rec {
+                            alt_scarce_start = Some((rec9, qty9));
+                            best_sw_sc = sc;
+                        }
+                        sc = sc_sw;
+                        rec9 = sw_rec;
+                        qty9 = q_sw;
+                    } else if !fast_mode && sc_sw > best_sw_sc && sw_rec != rec9 && (sc_sw as f64) >= (sc as f64) * 0.94 {
+                        best_sw_sc = sc_sw;
+                        alt_scarce_start = Some((sw_rec, q_sw));
+                    }
+                }
+            }
+        }
+
+        if enable_disk && (!fast_mode || max_search) {
+            let x_hint = [
+                if disk_green_cnt[0] > 0 { disk_green_cnt[0] as i32 * disk_max_lv[0] as i32 } else { 0 },
+                if disk_green_cnt[1] > 0 { disk_green_cnt[1] as i32 * disk_max_lv[1] as i32 } else { 0 },
+                if disk_green_cnt[2] > 0 { disk_green_cnt[2] as i32 * disk_max_lv[2] as i32 } else { 0 },
+            ];
+            if x_hint[0] + x_hint[1] + x_hint[2] > 0 {
+                if let Some(fresh_x) = construct_9(&state.scratch_team_p, &coupled_ses, Some(x_hint), 0.0, &mut used_r_tmp) {
+                    let mut q_fx = [0i32; 9];
+                    fill_self_lim(&state.recipes, &coupled_ses, &fresh_x, Some(x_hint), &mut self_lim_bonus9);
+                    let sc_fx = optimize_quantities(
+                        &state.recipes,
+                        &state.materials,
+                        &state.scratch_team_p,
+                        &count_dep3,
+                        &chefs9,
+                        &fresh_x,
+                        &mut q_fx,
+                        if fast_mode { 650 } else { 1800 },
+                        allow_partial,
+                        mat_red_opt,
+                        Some(&self_lim_bonus9),
+                        |k, r, q| eval_team_p(k, r, q, &state.scratch_team_p),
+                    );
+                    if (sc_fx as f64) > (sc as f64) * 1.03 {
+                        sc = sc_fx;
+                        rec9 = fresh_x;
+                        qty9 = q_fx;
+                    }
                 }
             }
         }
@@ -633,12 +709,14 @@ pub fn evaluate_full_team(
     let chefs3 = [&state.chefs[c0], &state.chefs[c1], &state.chefs[c2]];
     let (mut eq_picks, _) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, &rec9, &qty9, !fast_mode, sc)?;
 
-    // Helper: Full-system-aware 1-recipe swap + 9-dish re-assignment + Enhanced Bottleneck 2-Opt!
+    // Helper: Full-system-aware 1-recipe swap + 9-dish re-assignment + Enhanced Bottleneck / All-Pair 2-Opt!
     let run_full_recipe_swap = |cur_ses: &[SkillEffect; 3],
                                 cur_rec9: &mut [usize; 9],
                                 cur_qty9: &mut [i32; 9],
                                 extra_lim: Option<[i32; 3]>,
                                 max_passes: usize,
+                                override_cand_lim: Option<usize>,
+                                enable_two_opt: bool,
                                 eq_p_buf: &mut [i32],
                                 in_set_buf: &mut [u8]|
      -> i32 {
@@ -662,6 +740,69 @@ pub fn evaluate_full_team(
             disk_lvs,
             eq_p_buf,
         );
+        // Upgrade #1 (max mode): Conditional Aura Marginal Guidance (PerSkill Steam stacking + PerRank 神/传 stacking)
+        if max_search && enable_full_auras && has_any_cond_aura {
+            let mut steam_marginal_pct = 0.0f64;
+            for &ci in &team {
+                let oc = &state.chefs[ci];
+                if oc.per_skill_len > 0 {
+                    let s = oc.per_skill_start as usize;
+                    let e = s + oc.per_skill_len as usize;
+                    for op in &state.aura_ops[s..e] {
+                        let w = if op.is_pct != 0 { op.raw_val / 100.0 } else { op.raw_val / 500.0 };
+                        steam_marginal_pct += w.abs();
+                    }
+                }
+            }
+            // Also check PerRank aura strength per chef
+            let mut per_rank_w = [0.0f64; 3];
+            for k in 0..3 {
+                let oc = &state.chefs[team[k]];
+                if oc.partial_per_rank_len > 0 {
+                    let s = oc.partial_per_rank_start as usize;
+                    let e = s + oc.partial_per_rank_len as usize;
+                    for op in &state.aura_ops[s..e] {
+                        per_rank_w[k] += (op.raw_val / 100.0).abs() * 2.5;
+                    }
+                }
+                if oc.self_per_rank_len > 0 {
+                    let s = oc.self_per_rank_start as usize;
+                    let e = s + oc.self_per_rank_len as usize;
+                    for op in &state.aura_ops[s..e] {
+                        per_rank_w[k] += (op.raw_val / 100.0).abs() * 1.2;
+                    }
+                }
+            }
+            if steam_marginal_pct > 0.0 || per_rank_w[0] > 0.0 || per_rank_w[1] > 0.0 || per_rank_w[2] > 0.0 {
+                // Estimate typical single-dish total to convert team-wide % gain into per-portion bonus
+                let mut ref_total = 0i32;
+                for i in 0..9 {
+                    let kk = i / 3;
+                    let rr = cur_rec9[i];
+                    ref_total += eq_p_buf[kk * r_cnt + rr] * cur_qty9[i].max(1);
+                }
+                let steam_team_bonus = (ref_total as f64) * (steam_marginal_pct * 0.35).min(0.18);
+                for k in 0..3 {
+                    let row_off = k * r_cnt;
+                    let pr_bonus_tot = (ref_total as f64) * (per_rank_w[k] * 0.25).min(0.20);
+                    for r in 0..r_cnt {
+                        let sp = eq_p_buf[row_off + r];
+                        if sp <= 0 { continue; }
+                        let mut add_sp = 0i32;
+                        let cap_est = recipes.max_limit[r].max(1);
+                        if steam_team_bonus > 0.0 && (recipes.skill_mask[r] & 32) != 0 {
+                            add_sp += (steam_team_bonus / (cap_est as f64)) as i32;
+                        }
+                        if pr_bonus_tot > 0.0 && quality_ratio_fast(&eff_t3[k], recipes, r) >= 4 {
+                            add_sp += (pr_bonus_tot / (cap_est as f64)) as i32;
+                        }
+                        if add_sp > 0 {
+                            eq_p_buf[row_off + r] = sp + add_sp;
+                        }
+                    }
+                }
+            }
+        }
         let cd3 = [
             ch3[0].count_dep || cur_ses[0].has_count_dep(),
             ch3[1].count_dep || cur_ses[1].has_count_dep(),
@@ -686,6 +827,21 @@ pub fn evaluate_full_team(
             }
         };
 
+        let probe_nodes = if override_cand_lim.is_some() {
+            550
+        } else if max_search {
+            2000
+        } else {
+            1500
+        };
+        let accept_nodes = if override_cand_lim.is_some() {
+            900
+        } else if max_search {
+            3500
+        } else {
+            2500
+        };
+
         let mut sl_bon = [0i32; 9];
         fill_self_lim(recipes, cur_ses, cur_rec9, extra_lim, &mut sl_bon);
         let mut eq_score = optimize_quantities(
@@ -696,7 +852,7 @@ pub fn evaluate_full_team(
             &chefs9,
             cur_rec9,
             cur_qty9,
-            2500,
+            accept_nodes,
             allow_partial,
             mat_red_opt,
             Some(&sl_bon),
@@ -713,7 +869,13 @@ pub fn evaluate_full_team(
 
         // Precompute exact per-(chef, recipe) effective max cap (including MaterialReduce + 席丰陨 + selfMaxLimit!)
         // so both 1-opt and 2-opt have exact O(1) admissible upper-bound pruning even for 冬花/席丰陨!
-        let swap_cand_lim = if deep_search { 90usize } else { 75usize };
+        let swap_cand_lim = override_cand_lim.unwrap_or(if max_search {
+            120usize
+        } else if deep_search {
+            90usize
+        } else {
+            75usize
+        });
         let mut eff_cap_mat = vec![0i32; 3 * r_cnt];
         let mut eq_ranked: [Vec<(usize, i32)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for k in 0..3 {
@@ -750,197 +912,225 @@ pub fn evaluate_full_team(
         }
 
         let mut q_tmp = [0i32; 9];
+        let outer_cycles = if max_search && enable_two_opt { 2usize } else { 1usize };
 
-        for _pass in 0..max_passes {
-            let mut imp = false;
-            for slot in 0..9 {
-                let k = slot / 3;
-                let list = &eq_ranked[k];
-                let old_r = cur_rec9[slot];
-                let lim = list.len().min(swap_cand_lim);
-                let mut best_r: Option<usize> = None;
-                let mut best_sc = eq_score;
-                let mut other8_max = 0i32;
-                for s in 0..9 {
-                    if s == slot { continue; }
-                    let sk = s / 3;
-                    let sr = cur_rec9[s];
-                    other8_max += eq_p_buf[sk * r_cnt + sr] * eff_cap_mat[sk * r_cnt + sr];
-                }
-                in_set_buf[old_r] = 0;
-
-                for &(cr, cg) in &list[..lim] {
-                    if in_set_buf[cr] != 0 { continue; }
-                    if !cd3[k] && other8_max + cg <= best_sc {
-                        break; // list is sorted descending by true upper bound cg!
+        for _cycle in 0..outer_cycles {
+            for _pass in 0..max_passes {
+                let mut imp = false;
+                for slot in 0..9 {
+                    let k = slot / 3;
+                    let list = &eq_ranked[k];
+                    let old_r = cur_rec9[slot];
+                    let lim = list.len().min(swap_cand_lim);
+                    let mut best_r: Option<usize> = None;
+                    let mut best_sc = eq_score;
+                    let mut other8_max = 0i32;
+                    for s in 0..9 {
+                        if s == slot { continue; }
+                        let sk = s / 3;
+                        let sr = cur_rec9[s];
+                        other8_max += eq_p_buf[sk * r_cnt + sr] * eff_cap_mat[sk * r_cnt + sr];
                     }
-                    cur_rec9[slot] = cr;
-                    fill_self_lim(recipes, cur_ses, cur_rec9, extra_lim, &mut sl_bon);
-                    if !cd3[0] && !cd3[1] && !cd3[2]
-                        && !fast_can_beat_target_ex(
+                    in_set_buf[old_r] = 0;
+
+                    for &(cr, cg) in &list[..lim] {
+                        if in_set_buf[cr] != 0 { continue; }
+                        if !cd3[k] && other8_max + cg <= best_sc {
+                            break; // list is sorted descending by true upper bound cg!
+                        }
+                        cur_rec9[slot] = cr;
+                        fill_self_lim(recipes, cur_ses, cur_rec9, extra_lim, &mut sl_bon);
+                        if !cd3[0] && !cd3[1] && !cd3[2]
+                            && !fast_can_beat_target_ex(
+                                recipes,
+                                mats,
+                                eq_p_buf,
+                                &chefs9,
+                                cur_rec9,
+                                best_sc,
+                                mat_red_opt,
+                                Some(&sl_bon),
+                            )
+                        {
+                            continue;
+                        }
+                        let s = optimize_quantities(
                             recipes,
                             mats,
                             eq_p_buf,
+                            &cd3,
                             &chefs9,
                             cur_rec9,
-                            best_sc,
+                            &mut q_tmp,
+                            probe_nodes,
+                            allow_partial,
                             mat_red_opt,
                             Some(&sl_bon),
-                        )
-                    {
-                        continue;
+                            eval_eq,
+                        );
+                        if s > best_sc {
+                            best_sc = s;
+                            best_r = Some(cr);
+                        }
                     }
-                    let s = optimize_quantities(
-                        recipes,
-                        mats,
-                        eq_p_buf,
-                        &cd3,
-                        &chefs9,
-                        cur_rec9,
-                        &mut q_tmp,
-                        1500,
-                        allow_partial,
-                        mat_red_opt,
-                        Some(&sl_bon),
-                        eval_eq,
-                    );
-                    if s > best_sc {
-                        best_sc = s;
-                        best_r = Some(cr);
+                    if let Some(br) = best_r {
+                        cur_rec9[slot] = br;
+                        in_set_buf[br] = 1;
+                        fill_self_lim(recipes, cur_ses, cur_rec9, extra_lim, &mut sl_bon);
+                        eq_score = optimize_quantities(
+                            recipes,
+                            mats,
+                            eq_p_buf,
+                            &cd3,
+                            &chefs9,
+                            cur_rec9,
+                            cur_qty9,
+                            accept_nodes,
+                            allow_partial,
+                            mat_red_opt,
+                            Some(&sl_bon),
+                            eval_eq,
+                        );
+                        imp = true;
+                    } else {
+                        cur_rec9[slot] = old_r;
+                        in_set_buf[old_r] = 1;
                     }
                 }
-                if let Some(br) = best_r {
-                    cur_rec9[slot] = br;
-                    in_set_buf[br] = 1;
-                    fill_self_lim(recipes, cur_ses, cur_rec9, extra_lim, &mut sl_bon);
-                    eq_score = optimize_quantities(
-                        recipes,
-                        mats,
-                        eq_p_buf,
-                        &cd3,
-                        &chefs9,
-                        cur_rec9,
-                        cur_qty9,
-                        2500,
-                        allow_partial,
-                        mat_red_opt,
-                        Some(&sl_bon),
-                        eval_eq,
-                    );
-                    imp = true;
-                } else {
-                    cur_rec9[slot] = old_r;
-                    in_set_buf[old_r] = 1;
+
+                if let Some((re_sc, re_rec, _)) = best_assign_9_to_3_chefs(0, 1, 2, cur_rec9, cur_qty9, eval_eq) {
+                    if re_sc > eq_score {
+                        *cur_rec9 = re_rec;
+                        fill_self_lim(recipes, cur_ses, cur_rec9, extra_lim, &mut sl_bon);
+                        let s2 = optimize_quantities(
+                            recipes,
+                            mats,
+                            eq_p_buf,
+                            &cd3,
+                            &chefs9,
+                            cur_rec9,
+                            cur_qty9,
+                            accept_nodes,
+                            allow_partial,
+                            mat_red_opt,
+                            Some(&sl_bon),
+                            eval_eq,
+                        );
+                        if s2 > eq_score {
+                            eq_score = s2;
+                            imp = true;
+                        }
+                    }
+                }
+                if !imp {
+                    break;
                 }
             }
 
-            if let Some((re_sc, re_rec, _)) = best_assign_9_to_3_chefs(0, 1, 2, cur_rec9, cur_qty9, eval_eq) {
-                if re_sc > eq_score {
-                    *cur_rec9 = re_rec;
-                    fill_self_lim(recipes, cur_ses, cur_rec9, extra_lim, &mut sl_bon);
-                    let s2 = optimize_quantities(
-                        recipes,
-                        mats,
-                        eq_p_buf,
-                        &cd3,
-                        &chefs9,
-                        cur_rec9,
-                        cur_qty9,
-                        2500,
-                        allow_partial,
-                        mat_red_opt,
-                        Some(&sl_bon),
-                        eval_eq,
-                    );
-                    if s2 > eq_score {
-                        eq_score = s2;
-                        imp = true;
-                    }
-                }
-            }
-            if !imp {
+            if !enable_two_opt {
                 break;
             }
-        }
 
-        // Enhanced Bottleneck 2-Opt Swap!
-        let mut used_mat = [0i32; 47];
-        for i in 0..9 {
-            let r = cur_rec9[i];
-            let ml = recipes.mat_len[r] as usize;
-            let red = &chef_mat_red[i / 3];
-            for j in 0..ml {
-                let mid = recipes.mat_ids[r][j] as usize;
-                let mq = if any_mat_red && red[mid] > 0 {
-                    (recipes.mat_qtys[r][j] as i32 - red[mid] as i32).max(1)
-                } else {
-                    recipes.mat_qtys[r][j] as i32
-                };
-                used_mat[mid] += mq * cur_qty9[i];
-            }
-        }
-        let mut scarce_mat = [false; 47];
-        let scarce_thresh = if deep_search { 0.65 } else { 0.72 };
-        for m in 1..47 {
-            if mats[m] > 0 && (used_mat[m] as f64) >= (mats[m] as f64) * scarce_thresh {
-                scarce_mat[m] = true;
-            }
-        }
-        let mut slot_scarce_mask = [0u64; 9];
-        let mut bottleneck_slots = [0usize; 9];
-        let mut b_len = 0usize;
-        for i in 0..9 {
-            let r = cur_rec9[i];
-            let ml = recipes.mat_len[r] as usize;
-            let mut mask = 0u64;
-            for j in 0..ml {
-                let mid = recipes.mat_ids[r][j] as usize;
-                if scarce_mat[mid] {
-                    mask |= 1u64 << mid;
+            // Enhanced Bottleneck (or All-36-Pair in max mode) 2-Opt Swap!
+            let mut used_mat = [0i32; 47];
+            for i in 0..9 {
+                let r = cur_rec9[i];
+                let ml = recipes.mat_len[r] as usize;
+                let red = &chef_mat_red[i / 3];
+                for j in 0..ml {
+                    let mid = recipes.mat_ids[r][j] as usize;
+                    let mq = if any_mat_red && red[mid] > 0 {
+                        (recipes.mat_qtys[r][j] as i32 - red[mid] as i32).max(1)
+                    } else {
+                        recipes.mat_qtys[r][j] as i32
+                    };
+                    used_mat[mid] += mq * cur_qty9[i];
                 }
             }
-            slot_scarce_mask[i] = mask;
-            if mask != 0 {
-                bottleneck_slots[b_len] = i;
-                b_len += 1;
+            let mut scarce_mat = [false; 47];
+            let scarce_thresh = if max_search { 0.55 } else if deep_search { 0.65 } else { 0.72 };
+            for m in 1..47 {
+                if mats[m] > 0 && (used_mat[m] as f64) >= (mats[m] as f64) * scarce_thresh {
+                    scarce_mat[m] = true;
+                }
             }
-        }
+            let mut slot_scarce_mask = [0u64; 9];
+            let mut slot_all_mask = [0u64; 9];
+            let mut bottleneck_slots = [0usize; 9];
+            let mut b_len = 0usize;
+            for i in 0..9 {
+                let r = cur_rec9[i];
+                let ml = recipes.mat_len[r] as usize;
+                let mut mask = 0u64;
+                let mut amask = 0u64;
+                for j in 0..ml {
+                    let mid = recipes.mat_ids[r][j] as usize;
+                    amask |= 1u64 << mid;
+                    if scarce_mat[mid] {
+                        mask |= 1u64 << mid;
+                    }
+                }
+                slot_scarce_mask[i] = mask;
+                slot_all_mask[i] = amask;
+                if mask != 0 {
+                    bottleneck_slots[b_len] = i;
+                    b_len += 1;
+                }
+            }
 
-        if b_len >= 2 {
             let mut pairs = [(0usize, 0usize); 36];
             let mut p_len = 0usize;
-            for a in 0..b_len {
-                for b in (a + 1)..b_len {
-                    let s1 = bottleneck_slots[a];
-                    let s2 = bottleneck_slots[b];
-                    if (slot_scarce_mask[s1] & slot_scarce_mask[s2]) != 0 {
-                        pairs[p_len] = (s1, s2);
-                        p_len += 1;
+            let mut pair_seen = [[false; 9]; 9];
+            if b_len >= 2 {
+                for a in 0..b_len {
+                    for b in (a + 1)..b_len {
+                        let s1 = bottleneck_slots[a];
+                        let s2 = bottleneck_slots[b];
+                        if (slot_scarce_mask[s1] & slot_scarce_mask[s2]) != 0 {
+                            pairs[p_len] = (s1, s2);
+                            pair_seen[s1][s2] = true;
+                            p_len += 1;
+                        }
                     }
                 }
             }
-            // In deep_search mode, also add pairs involving any slot cooked below its base cap!
-            if deep_search && p_len < 14 {
+            let pair_cap = if max_search { 24usize } else if deep_search { 14usize } else { 8usize };
+            // In deep_search / max_search mode, add pairs involving any slot cooked below its effective cap!
+            if deep_search && p_len < pair_cap {
                 for s1 in 0..9 {
                     let r1 = cur_rec9[s1];
-                    if cur_qty9[s1] < recipes.max_limit[r1] {
+                    let cap1 = if max_search { eff_cap_mat[(s1 / 3) * r_cnt + r1] } else { recipes.max_limit[r1] };
+                    if cur_qty9[s1] < cap1 {
                         for s2 in (s1 + 1)..9 {
-                            if p_len >= 14 { break; }
-                            let mut dup = false;
-                            for p in 0..p_len {
-                                if pairs[p] == (s1, s2) { dup = true; break; }
-                            }
-                            if !dup && (slot_scarce_mask[s1] != 0 || slot_scarce_mask[s2] != 0) {
+                            if p_len >= pair_cap { break; }
+                            if !pair_seen[s1][s2] && (max_search || slot_scarce_mask[s1] != 0 || slot_scarce_mask[s2] != 0) {
                                 pairs[p_len] = (s1, s2);
+                                pair_seen[s1][s2] = true;
                                 p_len += 1;
                             }
                         }
                     }
                 }
             }
+            // In max_search mode, also add any pair sharing a material (mathematically non-separable);
+            // pairs with zero shared materials & both at full cap are mathematically separable and already optimal under 1-opt!
+            if max_search && p_len < pair_cap {
+                for s1 in 0..9 {
+                    for s2 in (s1 + 1)..9 {
+                        if p_len >= pair_cap { break; }
+                        if !pair_seen[s1][s2] && (slot_all_mask[s1] & slot_all_mask[s2]) != 0 {
+                            pairs[p_len] = (s1, s2);
+                            pair_seen[s1][s2] = true;
+                            p_len += 1;
+                        }
+                    }
+                }
+            }
 
-            let max_pairs = p_len.min(if deep_search { 14 } else { 8 });
-            let two_opt_w = if deep_search { 24usize } else { 15usize };
+            let max_pairs = p_len.min(pair_cap);
+            let two_opt_w = if max_search { 28usize } else if deep_search { 24usize } else { 15usize };
+            let two_opt_nodes = if max_search { 1200 } else { 900 };
+            let mut two_opt_improved = false;
 
             for pi in 0..max_pairs {
                 let (s1, s2) = pairs[pi];
@@ -958,8 +1148,6 @@ pub fn evaluate_full_team(
                 let mut best_r2: Option<usize> = None;
                 let mut best_sc = eq_score;
 
-                // Precompute constant sum_max of the other 7 slots for O(1) 2-opt upper-bound rejection
-                // Works for 100% of teams including 冬花 MaterialReduce + 席丰陨 + 糕苏苏!
                 let no_cd = !cd3[0] && !cd3[1] && !cd3[2];
                 let mut other7_max = 0i32;
                 if no_cd {
@@ -982,7 +1170,7 @@ pub fn evaluate_full_team(
                         let (r2, g2) = list2[i2];
                         if r2 == r1 || in_set_buf[r2] != 0 { continue; }
                         if no_cd && other7_max + g1 + g2 <= best_sc {
-                            break; // list2 is sorted descending by true upper bound g2!
+                            break;
                         }
                         cur_rec9[s2] = r2;
                         fill_self_lim(recipes, cur_ses, cur_rec9, extra_lim, &mut sl_bon);
@@ -1008,7 +1196,7 @@ pub fn evaluate_full_team(
                             &chefs9,
                             cur_rec9,
                             &mut q_tmp,
-                            900,
+                            two_opt_nodes,
                             allow_partial,
                             mat_red_opt,
                             Some(&sl_bon),
@@ -1036,7 +1224,7 @@ pub fn evaluate_full_team(
                         &chefs9,
                         cur_rec9,
                         cur_qty9,
-                        2500,
+                        accept_nodes,
                         allow_partial,
                         mat_red_opt,
                         Some(&sl_bon),
@@ -1056,7 +1244,7 @@ pub fn evaluate_full_team(
                                 &chefs9,
                                 cur_rec9,
                                 cur_qty9,
-                                2500,
+                                accept_nodes,
                                 allow_partial,
                                 mat_red_opt,
                                 Some(&sl_bon),
@@ -1067,12 +1255,16 @@ pub fn evaluate_full_team(
                             }
                         }
                     }
+                    two_opt_improved = true;
                 } else {
                     cur_rec9[s1] = old1;
                     cur_rec9[s2] = old2;
                     in_set_buf[old1] = 1;
                     in_set_buf[old2] = 1;
                 }
+            }
+            if !two_opt_improved {
+                break;
             }
         }
         eq_score
@@ -1083,9 +1275,15 @@ pub fn evaluate_full_team(
     let mut in_set_buf = vec![0u8; r_cnt];
 
     // 4. Full-system-aware 1-recipe swap + 2-opt before 席丰陨
-    let mut alt_rec9_cand: Option<[usize; 9]> = None;
-    if !fast_mode {
+    let mut alt_rec9_cands: Vec<([usize; 9], [i32; 9])> = Vec::new();
+    if fast_mode && max_search {
+        // Max mode fast-screen: 1 lightweight pass of 1-opt under equips to drastically reduce screening misranking!
         let eq_ses = [eq_picks[0].se, eq_picks[1].se, eq_picks[2].se];
+        run_full_recipe_swap(&eq_ses, &mut rec9, &mut qty9, None, 1, Some(36), false, &mut eq_p_buf, &mut in_set_buf);
+        if let Some((new_eq, _)) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, &rec9, &qty9, false, sc) {
+            eq_picks = new_eq;
+        }
+    } else if !fast_mode && !run_exact_polish {
         let x_hint_swap = if enable_disk {
             Some([
                 (if disk_green_cnt[0] > 0 { disk_green_cnt[0] as i32 } else { 1 }) * disk_lvs[0] as i32,
@@ -1097,23 +1295,82 @@ pub fn evaluate_full_team(
         };
         let mut rec_with_hint = rec9;
         let mut qty_with_hint = qty9;
-        run_full_recipe_swap(&eq_ses, &mut rec9, &mut qty9, None, 2, &mut eq_p_buf, &mut in_set_buf);
-        if let Some(xh) = x_hint_swap {
-            let sc_hint = run_full_recipe_swap(
-                &eq_ses,
-                &mut rec_with_hint,
-                &mut qty_with_hint,
-                Some(xh),
-                2,
-                &mut eq_p_buf,
-                &mut in_set_buf,
-            );
-            if sc_hint > 0 && rec_with_hint != rec9 {
-                alt_rec9_cand = Some(rec_with_hint);
+
+        if !max_search {
+            // Preserve exact Tier 0/1 ordering: swap both normal & x_hint under initial equips, then re-pick equips!
+            let eq_ses = [eq_picks[0].se, eq_picks[1].se, eq_picks[2].se];
+            run_full_recipe_swap(&eq_ses, &mut rec9, &mut qty9, None, 2, None, true, &mut eq_p_buf, &mut in_set_buf);
+            if let Some(xh) = x_hint_swap {
+                let sc_hint = run_full_recipe_swap(
+                    &eq_ses,
+                    &mut rec_with_hint,
+                    &mut qty_with_hint,
+                    Some(xh),
+                    2,
+                    None,
+                    true,
+                    &mut eq_p_buf,
+                    &mut in_set_buf,
+                );
+                if sc_hint > 0 && rec_with_hint != rec9 {
+                    alt_rec9_cands.push((rec_with_hint, qty_with_hint));
+                }
             }
-        }
-        if let Some((new_eq, _)) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, &rec9, &qty9, true, sc) {
-            eq_picks = new_eq;
+            if let Some((new_eq, _)) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, &rec9, &qty9, true, sc) {
+                eq_picks = new_eq;
+            }
+        } else {
+            // Max mode: iterative Equip <-> Recipe convergence (up to 2 rounds) + x_hint + scarcity start!
+            for iter in 0..2 {
+                let prev_rec9 = rec9;
+                let prev_eq_ids = [eq_picks[0].id, eq_picks[1].id, eq_picks[2].id];
+                let eq_ses = [eq_picks[0].se, eq_picks[1].se, eq_picks[2].se];
+                run_full_recipe_swap(&eq_ses, &mut rec9, &mut qty9, None, 3, None, true, &mut eq_p_buf, &mut in_set_buf);
+                if let Some((new_eq, _)) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, &rec9, &qty9, true, sc) {
+                    eq_picks = new_eq;
+                }
+                if iter > 0 && rec9 == prev_rec9 && [eq_picks[0].id, eq_picks[1].id, eq_picks[2].id] == prev_eq_ids {
+                    break;
+                }
+            }
+
+            if let Some(xh) = x_hint_swap {
+                let eq_ses = [eq_picks[0].se, eq_picks[1].se, eq_picks[2].se];
+                let sc_hint = run_full_recipe_swap(
+                    &eq_ses,
+                    &mut rec_with_hint,
+                    &mut qty_with_hint,
+                    Some(xh),
+                    2,
+                    None,
+                    true,
+                    &mut eq_p_buf,
+                    &mut in_set_buf,
+                );
+                if sc_hint > 0 && rec_with_hint != rec9 {
+                    alt_rec9_cands.push((rec_with_hint, qty_with_hint));
+                }
+            }
+
+            if let Some((mut s_rec, mut s_qty)) = alt_scarce_start {
+                if let Some((s_eq, _)) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, &s_rec, &s_qty, true, sc) {
+                    let s_ses = [s_eq[0].se, s_eq[1].se, s_eq[2].se];
+                    let sc_s = run_full_recipe_swap(
+                        &s_ses,
+                        &mut s_rec,
+                        &mut s_qty,
+                        None,
+                        2,
+                        None,
+                        true,
+                        &mut eq_p_buf,
+                        &mut in_set_buf,
+                    );
+                    if sc_s > 0 && s_rec != rec9 && !alt_rec9_cands.iter().any(|(r, _)| *r == s_rec) {
+                        alt_rec9_cands.push((s_rec, s_qty));
+                    }
+                }
+            }
         }
     }
 
@@ -1162,7 +1419,7 @@ pub fn evaluate_full_team(
     let eval_final_from_recipes = |target_rec9: &[usize; 9],
                                    target_eq: &[EquipPick; 3],
                                    p_scratch: &mut [i32]|
-     -> Option<(FullTeamEval, [SkillEffect; 3])> {
+     -> Option<(FullTeamEval, [SkillEffect; 3], [EquipPick; 3])> {
         let f_ses = [target_eq[0].se, target_eq[1].se, target_eq[2].se];
         let ch3 = [&state.chefs[c0], &state.chefs[c1], &state.chefs[c2]];
         let eff_t3 = [
@@ -1170,7 +1427,7 @@ pub fn evaluate_full_team(
             EffectiveChefTech::from(ch3[1], &f_ses[1]),
             EffectiveChefTech::from(ch3[2], &f_ses[2]),
         ];
-        // Build exact price matrix for f_ses on all recipes (or only used 9 recipes — wait, optimize_quantities uses p_mat[k*R + r]!)
+        // Build exact price matrix for f_ses on used 9 recipes
         for k in 0..3 {
             for j in 0..3 {
                 let r = target_rec9[k * 3 + j];
@@ -1199,7 +1456,7 @@ pub fn evaluate_full_team(
             &chefs9,
             target_rec9,
             &mut t_qty9,
-            if fast_mode { 1200 } else { 3000 },
+            if fast_mode { 1200 } else if max_search { 5000 } else { 3000 },
             allow_partial,
             mat_red_opt,
             Some(&sl_bon),
@@ -1261,6 +1518,7 @@ pub fn evaluate_full_team(
                         &state.skill_ambers,
                         s_by_c[k],
                         extra_lv,
+                        max_search && !fast_mode,
                     )?;
 
                     // Append 席丰陨 slots
@@ -1287,7 +1545,8 @@ pub fn evaluate_full_team(
             let mut best_pack = eval_disk_cfg(&t_qty9, [0, 0, 0], [None, None, None]);
             let mut cur_x = [0u8; 3];
             let mut cur_suit: [Option<u8>; 3] = [None, None, None];
-            let rounds = if fast_mode { 1 } else { 2 };
+            let rounds = if fast_mode { 1 } else if max_search { 3 } else { 2 };
+            let disk_q_nodes = if fast_mode { 400 } else if max_search { 4000 } else { 2500 };
 
             for _r in 0..rounds {
                 let mut changed = false;
@@ -1312,6 +1571,8 @@ pub fn evaluate_full_team(
                             &[None]
                         } else if fast_mode && !deep_search && disk_green_cnt[k] == 0 {
                             &[Some(SUIT_RANK)]
+                        } else if max_search && !fast_mode {
+                            &[Some(SUIT_RANK), Some(SUIT_ALL_SKILL), Some(SUIT_ENHANCE)]
                         } else {
                             &[Some(SUIT_RANK), Some(SUIT_ENHANCE)]
                         };
@@ -1342,7 +1603,7 @@ pub fn evaluate_full_team(
                                 &chefs9,
                                 target_rec9,
                                 &mut q_test,
-                                if fast_mode { 400 } else { 2500 },
+                                disk_q_nodes,
                                 allow_partial,
                                 mat_red_opt,
                                 Some(&sl_bon),
@@ -1363,6 +1624,67 @@ pub fn evaluate_full_team(
                 }
                 if !changed {
                     break;
+                }
+            }
+
+            // In max mode, run 1 pairwise 2-chef 席丰陨 transfer pass AFTER coordinate descent converges!
+            if max_search && !fast_mode {
+                let chef_pairs = [(0usize, 1usize), (0, 2), (1, 2)];
+                for &(a, b) in &chef_pairs {
+                    let max_a = disk_green_cnt[a] + 1;
+                    let max_b = disk_green_cnt[b] + 1;
+                    let dirs = [(1i8, -1i8), (-1i8, 1i8)];
+                    for &(da, db) in &dirs {
+                        let na = cur_x[a] as i8 + da;
+                        let nb = cur_x[b] as i8 + db;
+                        if na < 0 || nb < 0 || na > max_a as i8 || nb > max_b as i8 {
+                            continue;
+                        }
+                        let mut test_x = cur_x;
+                        test_x[a] = na as u8;
+                        test_x[b] = nb as u8;
+                        let sa_opts: &[Option<u8>] = if test_x[a] == 0 { &[None] } else { &[Some(SUIT_RANK), Some(SUIT_ENHANCE)] };
+                        let sb_opts: &[Option<u8>] = if test_x[b] == 0 { &[None] } else { &[Some(SUIT_RANK), Some(SUIT_ENHANCE)] };
+                        for &sa in sa_opts {
+                            for &sb in sb_opts {
+                                let mut test_suit = cur_suit;
+                                test_suit[a] = sa;
+                                test_suit[b] = sb;
+                                let mut bon = [0i32; 3];
+                                for kk in 0..3 {
+                                    let elv = disk_max_lv[kk]
+                                        + disk_extra_lv[kk]
+                                        + if test_suit[kk] == Some(SUIT_ENHANCE) { 2 } else { 0 };
+                                    bon[kk] = (test_x[kk] as i32) * (elv as i32);
+                                }
+                                fill_self_lim(&state.recipes, &f_ses, target_rec9, Some(bon), &mut sl_bon);
+                                let mut q_test = [0i32; 9];
+                                let q_sc = optimize_quantities(
+                                    &state.recipes,
+                                    &state.materials,
+                                    p_scratch,
+                                    &cd3,
+                                    &chefs9,
+                                    target_rec9,
+                                    &mut q_test,
+                                    2500,
+                                    allow_partial,
+                                    mat_red_opt,
+                                    Some(&sl_bon),
+                                    eval_f,
+                                );
+                                if q_sc > 0 {
+                                    if let Some(pack) = eval_disk_cfg(&q_test, test_x, test_suit) {
+                                        if best_pack.as_ref().map_or(true, |bp| pack.0 > bp.0) {
+                                            best_pack = Some(pack);
+                                            cur_x = test_x;
+                                            cur_suit = test_suit;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1432,18 +1754,18 @@ pub fn evaluate_full_team(
             used_x,
             used_suit,
         };
-        Some((eval, f_ses))
+        Some((eval, f_ses, *target_eq))
     };
 
     let mut best_pair = eval_final_from_recipes(&rec9, &eq_picks, &mut eq_p_buf);
 
-    if let Some(alt_rec9) = alt_rec9_cand {
-        if !fast_mode {
-            if let Some((alt_eq0, _)) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, &alt_rec9, &qty9, true, sc) {
-                if let Some((va_c, va_e)) = verify_and_rebuild_auras(&alt_rec9, &qty9, &coupled_ses, &alt_eq0) {
-                    if let Some((alt_eval, alt_fses)) = eval_final_from_recipes(&alt_rec9, &va_e, &mut eq_p_buf) {
+    if !fast_mode {
+        for (alt_rec9, alt_qty9) in &alt_rec9_cands {
+            if let Some((alt_eq0, _)) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, alt_rec9, alt_qty9, true, sc) {
+                if let Some((va_c, va_e)) = verify_and_rebuild_auras(alt_rec9, alt_qty9, &coupled_ses, &alt_eq0) {
+                    if let Some((alt_eval, alt_fses, alt_eq_out)) = eval_final_from_recipes(alt_rec9, &va_e, &mut eq_p_buf) {
                         if best_pair.as_ref().map_or(true, |bp| alt_eval.grand_total > bp.0.grand_total) {
-                            best_pair = Some((alt_eval, alt_fses));
+                            best_pair = Some((alt_eval, alt_fses, alt_eq_out));
                             coupled_ses = va_c;
                         }
                     }
@@ -1453,40 +1775,434 @@ pub fn evaluate_full_team(
     }
 
     // Second-pass joint polish in !fast_mode after discovering 席丰陨 counts!
-    if !fast_mode && enable_disk {
-        if let Some((ref cur_best, cur_fses)) = best_pair {
-            let ux = cur_best.used_x;
-            if ux[0] + ux[1] + ux[2] > 0 {
-                let mut active_bon = [0i32; 3];
-                for kk in 0..3 {
-                    let elv = disk_max_lv[kk]
-                        + disk_extra_lv[kk]
-                        + if cur_best.used_suit[kk] == Some(SUIT_ENHANCE) { 2 } else { 0 };
-                    active_bon[kk] = (ux[kk] as i32) * (elv as i32);
-                }
-                let mut rec_p2 = cur_best.rec9;
-                let mut qty_p2 = cur_best.qty9;
-                run_full_recipe_swap(
-                    &cur_fses,
-                    &mut rec_p2,
-                    &mut qty_p2,
-                    Some(active_bon),
-                    2,
-                    &mut eq_p_buf,
-                    &mut in_set_buf,
-                );
-                if let Some((eq_p2, _)) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, &rec_p2, &qty_p2, true, sc) {
-                    if let Some((_, vp2_e)) = verify_and_rebuild_auras(&rec_p2, &qty_p2, &coupled_ses, &eq_p2) {
-                        if let Some((eval_p2, fses_p2)) = eval_final_from_recipes(&rec_p2, &vp2_e, &mut eq_p_buf) {
-                            if eval_p2.grand_total > cur_best.grand_total {
-                                best_pair = Some((eval_p2, fses_p2));
+    if !fast_mode && !run_exact_polish && enable_disk {
+        let post_x_rounds = if max_search { 2usize } else { 1usize };
+        for _pr in 0..post_x_rounds {
+            let mut improved_x = false;
+            if let Some((ref cur_best, cur_fses, _)) = best_pair {
+                let ux = cur_best.used_x;
+                if ux[0] + ux[1] + ux[2] > 0 {
+                    let mut active_bon = [0i32; 3];
+                    for kk in 0..3 {
+                        let elv = disk_max_lv[kk]
+                            + disk_extra_lv[kk]
+                            + if cur_best.used_suit[kk] == Some(SUIT_ENHANCE) { 2 } else { 0 };
+                        active_bon[kk] = (ux[kk] as i32) * (elv as i32);
+                    }
+                    let mut rec_p2 = cur_best.rec9;
+                    let mut qty_p2 = cur_best.qty9;
+                    run_full_recipe_swap(
+                        &cur_fses,
+                        &mut rec_p2,
+                        &mut qty_p2,
+                        Some(active_bon),
+                        if max_search { 3 } else { 2 },
+                        None,
+                        true,
+                        &mut eq_p_buf,
+                        &mut in_set_buf,
+                    );
+                    if let Some((eq_p2, _)) = pick_equips(state, chefs3, &coupled_ses, disk_lvs, &rec_p2, &qty_p2, true, sc) {
+                        if let Some((vp2_c, vp2_e)) = verify_and_rebuild_auras(&rec_p2, &qty_p2, &coupled_ses, &eq_p2) {
+                            if let Some((eval_p2, fses_p2, eq_p2_out)) = eval_final_from_recipes(&rec_p2, &vp2_e, &mut eq_p_buf) {
+                                if eval_p2.grand_total > cur_best.grand_total {
+                                    best_pair = Some((eval_p2, fses_p2, eq_p2_out));
+                                    coupled_ses = vp2_c;
+                                    improved_x = true;
+                                }
                             }
                         }
                     }
                 }
             }
+            if !improved_x {
+                break;
+            }
         }
     }
 
-    best_pair.map(|(ev, _)| ev)
+    // 7. EXACT-OBJECTIVE FINAL POLISH (max mode only, triggered once per winning team ordering!):
+    // Directly optimizes the TRUE grand_total (exact disk + real color-matched ambers + real 3-piece suit +
+    // exact 1-condiment-per-chef synergy + exact quantities + conditional auras), closing the proxy-vs-exact gap!
+    if run_exact_polish && max_search && !fast_mode {
+        if let Some((ref init_ev, _, init_eq)) = best_pair {
+            let mut cur_rec9 = init_ev.rec9;
+            let mut cur_qty9 = init_ev.qty9;
+            let mut cur_eq = init_eq;
+            let mut cur_ux = init_ev.used_x;
+            let mut cur_usuit = init_ev.used_suit;
+            let mut cur_gt = init_ev.grand_total;
+
+            let eval_exact_fixed = |t_rec9: &[usize; 9],
+                                    t_eq: &[EquipPick; 3],
+                                    ux: [u8; 3],
+                                    usuit: [Option<u8>; 3],
+                                    p_scr: &mut [i32]|
+             -> i32 {
+                // Re-verify conditional auras strictly if present
+                let f_ses = if has_any_cond_aura {
+                    let mut actual_per_rank = [0i32; 3];
+                    let mut actual_same_skill = [0i32; 3];
+                    let mut actual_steam_cnt = 0i32;
+                    for k in 0..3 {
+                        let ch = &state.chefs[team[k]];
+                        let eff_t = EffectiveChefTech::from(ch, &t_eq[k].se);
+                        let mut common_mask = 0b111111u8;
+                        for j in 0..3 {
+                            let r = t_rec9[k * 3 + j];
+                            let sm = state.recipes.skill_mask[r];
+                            if (sm & 32) != 0 { actual_steam_cnt += 1; }
+                            common_mask &= sm;
+                            if quality_ratio_fast(&eff_t, &state.recipes, r) >= 4 {
+                                actual_per_rank[k] += 1;
+                            }
+                        }
+                        actual_same_skill[k] = if common_mask != 0 { 1 } else { 0 };
+                    }
+                    let rebuilt_c = build_coupled_ses(state, team, actual_per_rank, actual_same_skill, actual_steam_cnt);
+                    let mut out_se = rebuilt_c;
+                    if state.cfg.enable_equip {
+                        for k in 0..3 {
+                            let eid = t_eq[k].id;
+                            if eid >= 0 {
+                                if let Some(eidx) = state.equips.iter().position(|e| e.id == eid) {
+                                    out_se[k] = apply_equip_ops(state, &rebuilt_c[k], &state.chefs[team[k]], eidx);
+                                }
+                            }
+                        }
+                    }
+                    out_se
+                } else {
+                    [t_eq[0].se, t_eq[1].se, t_eq[2].se]
+                };
+
+                let ch3 = [&state.chefs[c0], &state.chefs[c1], &state.chefs[c2]];
+                let eff_t3 = [
+                    EffectiveChefTech::from(ch3[0], &f_ses[0]),
+                    EffectiveChefTech::from(ch3[1], &f_ses[1]),
+                    EffectiveChefTech::from(ch3[2], &f_ses[2]),
+                ];
+                for k in 0..3 {
+                    for j in 0..3 {
+                        let r = t_rec9[k * 3 + j];
+                        let lim = state.recipes.max_limit[r];
+                        let sp = cal_price_and_base_fast(ch3[k], &f_ses[k], &eff_t3[k], &state.recipes, r, lim).0;
+                        if sp <= 0 && !(ch3[k].count_dep || f_ses[k].has_count_dep()) {
+                            return -1;
+                        }
+                        p_scr[k * r_cnt + r] = sp;
+                    }
+                }
+                let cd3 = [
+                    ch3[0].count_dep || f_ses[0].has_count_dep(),
+                    ch3[1].count_dep || f_ses[1].has_count_dep(),
+                    ch3[2].count_dep || f_ses[2].has_count_dep(),
+                ];
+                let eval_f = |k: usize, r: usize, q: i32| -> i32 {
+                    cal_price_and_base_fast(ch3[k], &f_ses[k], &eff_t3[k], &state.recipes, r, q).0
+                };
+
+                let mut bon = [0i32; 3];
+                if enable_disk {
+                    for kk in 0..3 {
+                        let elv = disk_max_lv[kk]
+                            + disk_extra_lv[kk]
+                            + if usuit[kk] == Some(SUIT_ENHANCE) { 2 } else { 0 };
+                        bon[kk] = (ux[kk] as i32) * (elv as i32);
+                    }
+                }
+                let mut sl_bon = [0i32; 9];
+                fill_self_lim(
+                    &state.recipes,
+                    &f_ses,
+                    t_rec9,
+                    if enable_disk { Some(bon) } else { None },
+                    &mut sl_bon,
+                );
+                let mut q_out = [0i32; 9];
+                let q_sc = optimize_quantities(
+                    &state.recipes,
+                    &state.materials,
+                    p_scr,
+                    &cd3,
+                    &chefs9,
+                    t_rec9,
+                    &mut q_out,
+                    1600,
+                    allow_partial,
+                    mat_red_opt,
+                    Some(&sl_bon),
+                    eval_f,
+                );
+                if q_sc <= 0 {
+                    return -1;
+                }
+
+                let mut s_disk = q_sc;
+                let mut bs9 = [0.0f64; 9];
+                if enable_disk {
+                    let mut tot = 0i32;
+                    for k in 0..3 {
+                        let max_lv = disk_max_lv[k];
+                        let extra_lv = disk_extra_lv[k];
+                        let orig_slots = disk_slots3[k];
+                        let recs3 = [t_rec9[k * 3], t_rec9[k * 3 + 1], t_rec9[k * 3 + 2]];
+                        let q3 = [q_out[k * 3], q_out[k * 3 + 1], q_out[k * 3 + 2]];
+                        let x_cnt = ux[k];
+                        let mut adj_slots = [0u8; 4];
+                        let mut adj_len = 0usize;
+                        let mut rem = x_cnt;
+                        for &col in &orig_slots {
+                            if col == 2 && rem > 0 {
+                                rem -= 1;
+                                continue;
+                            }
+                            adj_slots[adj_len] = col;
+                            adj_len += 1;
+                        }
+                        if rem == 0 {
+                            adj_slots[adj_len] = 0;
+                            adj_len += 1;
+                        }
+                        let dr = match optimize_disk_for_single_chef(
+                            ch3[k],
+                            &f_ses[k],
+                            &adj_slots[..adj_len],
+                            max_lv,
+                            &state.recipes,
+                            &recs3,
+                            &q3,
+                            &state.price_ambers,
+                            &state.skill_ambers,
+                            usuit[k],
+                            extra_lv,
+                            true,
+                        ) {
+                            Some(d) => d,
+                            None => return -1,
+                        };
+                        tot += dr.total_score;
+                        bs9[k * 3] = dr.base_scores3[0];
+                        bs9[k * 3 + 1] = dr.base_scores3[1];
+                        bs9[k * 3 + 2] = dr.base_scores3[2];
+                    }
+                    s_disk = tot;
+                } else {
+                    for i in 0..9 {
+                        let k = i / 3;
+                        let r = t_rec9[i];
+                        let (_, eff_base, _) =
+                            cal_price_and_base_fast(ch3[k], &f_ses[k], &eff_t3[k], &state.recipes, r, q_out[i]);
+                        bs9[i] = eff_base * (q_out[i] as f64);
+                    }
+                }
+
+                let c_gain = if enable_cond && state.cond_k > 0 {
+                    solve_condiments_1_per_chef(
+                        state.cond_k,
+                        r_cnt,
+                        &state.cond_bonus,
+                        t_rec9,
+                        &bs9,
+                        state.cfg.unique_condiment,
+                    )
+                    .0
+                } else {
+                    0
+                };
+                s_disk + c_gain
+            };
+
+            for _ex_round in 0..2 {
+                let mut ex_imp = false;
+
+                // Step A: 100% Exact Full-462-Equip Scoring + 3-Chef Joint Unique Matching + PerRank Cross-Chef Polish!
+                if state.cfg.enable_equip {
+                    if let Some((ref cur_ev_ref, _, _)) = best_pair {
+                        if let Some(eq_ev) = crate::equip_exact::optimize_equips_exact_joint(
+                            state,
+                            cur_ev_ref,
+                            2000,
+                            &mut eq_p_buf,
+                        ) {
+                            if eq_ev.grand_total > cur_gt {
+                                let (new_c, new_f) = crate::equip_exact::compute_exact_ses_for_team(
+                                    state,
+                                    team,
+                                    &eq_ev.rec9,
+                                    eq_ev.equip_ids,
+                                );
+                                coupled_ses = new_c;
+                                for k in 0..3 {
+                                    let eid = eq_ev.equip_ids[k];
+                                    let copies = if state.cfg.unique_equip && eid >= 0 {
+                                        state.equips.iter().find(|e| e.id == eid).map_or(99, |e| e.copies)
+                                    } else {
+                                        99
+                                    };
+                                    cur_eq[k] = EquipPick { id: eid, copies, score: 0, se: new_f[k] };
+                                }
+                                cur_rec9 = eq_ev.rec9;
+                                cur_qty9 = eq_ev.qty9;
+                                cur_ux = eq_ev.used_x;
+                                cur_usuit = eq_ev.used_suit;
+                                cur_gt = eq_ev.grand_total;
+                                best_pair = Some((eq_ev, new_f, cur_eq));
+                                ex_imp = true;
+                            }
+                        }
+                    }
+                }
+
+                // Step B: Exact-Objective Cross-Chef Dish Swap (27 swaps -> aligns single-condiment & color-amber synergy!)
+                {
+                    let mut best_swap: Option<(usize, usize)> = None;
+                    for i in 0..9 {
+                        for j in (i + 1)..9 {
+                            if i / 3 == j / 3 {
+                                continue;
+                            }
+                            cur_rec9.swap(i, j);
+                            let gt = eval_exact_fixed(&cur_rec9, &cur_eq, cur_ux, cur_usuit, &mut eq_p_buf);
+                            cur_rec9.swap(i, j);
+                            if gt > cur_gt {
+                                cur_gt = gt;
+                                best_swap = Some((i, j));
+                            }
+                        }
+                    }
+                    if let Some((bi, bj)) = best_swap {
+                        cur_rec9.swap(bi, bj);
+                        ex_imp = true;
+                    }
+                }
+
+                // Step C: Exact-Objective 1-Opt Dish Polish (Top-26 candidates per slot scored by EXACT disk + condiment!)
+                {
+                    let f_ses = [cur_eq[0].se, cur_eq[1].se, cur_eq[2].se];
+                    let ses_ref = [&f_ses[0], &f_ses[1], &f_ses[2]];
+                    fill_team_price_matrix(
+                        chefs3,
+                        ses_ref,
+                        &state.recipes,
+                        true,
+                        enable_disk,
+                        enable_cond,
+                        &state.best_cond_bonus,
+                        disk_lvs,
+                        &mut eq_p_buf,
+                    );
+                    let mut cand_lists: [Vec<(usize, i32)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                    for k in 0..3 {
+                        let elv = disk_max_lv[k]
+                            + disk_extra_lv[k]
+                            + if cur_usuit[k] == Some(SUIT_ENHANCE) { 2 } else { 0 };
+                        let xb = if enable_disk { (cur_ux[k] as i32) * (elv as i32) } else { 0 };
+                        let red = &chef_mat_red[k];
+                        let row_off = k * r_cnt;
+                        let mut list: Vec<(usize, i32)> = Vec::with_capacity(128);
+                        for r in 0..r_cnt {
+                            let sp = eq_p_buf[row_off + r];
+                            if sp <= 0 { continue; }
+                            let rar = state.recipes.rarity[r] as usize;
+                            let mut cap = state.recipes.base_cap[r] + xb + f_ses[k].self_max_limit[rar] as i32;
+                            let ml = state.recipes.mat_len[r] as usize;
+                            for j in 0..ml {
+                                let mid = state.recipes.mat_ids[r][j] as usize;
+                                let mq = if any_mat_red && red[mid] > 0 {
+                                    (state.recipes.mat_qtys[r][j] as i32 - red[mid] as i32).max(1)
+                                } else {
+                                    state.recipes.mat_qtys[r][j] as i32
+                                };
+                                let av = state.materials[mid] / mq;
+                                if av < cap { cap = av; }
+                            }
+                            if cap > 0 {
+                                list.push((r, sp * cap));
+                            }
+                        }
+                        if list.len() > 20 {
+                            list.select_nth_unstable_by(20, |a, b| b.1.cmp(&a.1));
+                            list.truncate(20);
+                        }
+                        list.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                        cand_lists[k] = list;
+                    }
+
+                    in_set_buf.fill(0);
+                    for &r in &cur_rec9 {
+                        in_set_buf[r] = 1;
+                    }
+                    for slot in 0..9 {
+                        let k = slot / 3;
+                        let old_r = cur_rec9[slot];
+                        in_set_buf[old_r] = 0;
+                        let mut best_r: Option<usize> = None;
+                        for &(cr, _) in &cand_lists[k] {
+                            if in_set_buf[cr] != 0 {
+                                continue;
+                            }
+                            cur_rec9[slot] = cr;
+                            let gt = eval_exact_fixed(&cur_rec9, &cur_eq, cur_ux, cur_usuit, &mut eq_p_buf);
+                            if gt > cur_gt {
+                                cur_gt = gt;
+                                best_r = Some(cr);
+                            }
+                        }
+                        if let Some(br) = best_r {
+                            cur_rec9[slot] = br;
+                            in_set_buf[br] = 1;
+                            ex_imp = true;
+                        } else {
+                            cur_rec9[slot] = old_r;
+                            in_set_buf[old_r] = 1;
+                        }
+                    }
+                }
+
+                if ex_imp {
+                    // Re-evaluate via full eval_final_from_recipes so 席丰陨/suit/condiment/auras also re-adapt!
+                    let rebuilt_eq = if has_any_cond_aura {
+                        if let Some((vc, _)) = verify_and_rebuild_auras(&cur_rec9, &cur_qty9, &coupled_ses, &cur_eq) {
+                            coupled_ses = vc;
+                            let mut re_eq = cur_eq;
+                            for k in 0..3 {
+                                let eid = cur_eq[k].id;
+                                re_eq[k].se = if state.cfg.enable_equip && eid >= 0 {
+                                    if let Some(eidx) = state.equips.iter().position(|e| e.id == eid) {
+                                        apply_equip_ops(state, &coupled_ses[k], &state.chefs[team[k]], eidx)
+                                    } else {
+                                        coupled_ses[k]
+                                    }
+                                } else {
+                                    coupled_ses[k]
+                                };
+                            }
+                            re_eq
+                        } else {
+                            cur_eq
+                        }
+                    } else {
+                        cur_eq
+                    };
+                    if let Some((new_ev, new_fses, new_eq)) =
+                        eval_final_from_recipes(&cur_rec9, &rebuilt_eq, &mut eq_p_buf)
+                    {
+                        if best_pair.as_ref().map_or(true, |bp| new_ev.grand_total > bp.0.grand_total) {
+                            cur_qty9 = new_ev.qty9;
+                            cur_ux = new_ev.used_x;
+                            cur_usuit = new_ev.used_suit;
+                            cur_gt = new_ev.grand_total;
+                            cur_eq = new_eq;
+                            best_pair = Some((new_ev, new_fses, new_eq));
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    best_pair.map(|(ev, _, _)| ev)
 }

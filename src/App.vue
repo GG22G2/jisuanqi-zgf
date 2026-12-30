@@ -25,8 +25,9 @@
           <div v-if="!calConfig.useLegacyEngine" class="form-row">
             <label class="form-label">搜索强度</label>
             <select v-model="calConfig.searchDepth" class="control">
-              <option value="extreme">深度冲榜 · Rust WASM 极限（广域初筛 + Top48 双起点 2-opt）</option>
-              <option value="standard">标准极速 · Rust WASM 加速（亚秒级出解）</option>
+              <option value="fast">极速</option>
+              <option value="balanced">均衡</option>
+              <option value="max">max</option>
             </select>
           </div>
 
@@ -250,7 +251,7 @@
           <p>奖励倍数取自白采菊花，游戏数据取自图鉴网。</p>
           <p>已升级至 Rust WASM（SIMD128 + 栈上零分配）+ 多核 Web Worker 动态任务窃取引擎（多目标束搜索 + 280无序划分 + 非满份数精确分支定界 + 强化双起点 2-opt）。</p>
           <p>已支持：全跨厨师光环（Partial / Next 自动最优座次 / PerRank / SameSkill / PerSkill）、食材减耗技能（解鲁/雷恩/泳舞鸥/绛/冬花）、全量 3 星厨具、满级突破心法盘（真实红/绿/蓝颜色槽 + 第4万能槽 + 品级至上/全技法/强化玉 3 件套 + 多席丰陨提上限）、1厨1调料 3 星调料。</p>
-          <p>支持「深度冲榜」与「标准极速」两档搜索强度，并保留「原版旧引擎」同场对照。</p>
+          <p>支持「极速」「均衡」「max」三档搜索强度（默认均衡；max 档面向极限冲榜，集成全量 C(N,3) 厨师空间穷举扫描、条件光环边际感知、Top-300 多样性精修、厨具原型多起点、调料集群换菜、2 轮闭环 14 轮破坏重构 ILS、全组合席丰陨穷举与精确目标 280 划分/2-opt 精修），并保留「原版旧引擎」同场对照。</p>
         </div>
         </TabPanel>
       </TabPanels>
@@ -317,7 +318,7 @@ export default {
         beamWidth: isMobile ? 140 : 200,
         maxGroupsKeep: isMobile ? 400 : 550,
         lnsRounds: 4,
-        searchDepth: isMobile ? 'standard' : 'extreme',
+        searchDepth: isMobile ? 'fast' : 'balanced',
       },
       legacy: {
         useLegacyEngine: true,
