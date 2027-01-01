@@ -16,14 +16,16 @@ impl EffectiveChefTech {
             use core::arch::wasm32::*;
             let one = f64x2_splat(1.0);
             let zero = f64x2_splat(0.0);
-            // Process 6 axes in 3 SIMD128 f64x2 lanes
+            let eps = f64x2_splat(1e-9);
+            // Process 6 axes in 3 SIMD128 f64x2 lanes (ceil matches Baicai & foodgamere)
             for i in 0..3 {
                 let a = i * 2;
                 let base = f64x2(chef.tech[a], chef.tech[a + 1]);
                 let add = f64x2(se.tech_add[a], se.tech_add[a + 1]);
                 let pct = f64x2(se.tech_pct[a], se.tech_pct[a + 1]);
                 let res = f64x2_mul(f64x2_add(base, add), f64x2_add(one, pct));
-                let clamped = f64x2_max(res, zero);
+                let ceiled = f64x2_ceil(f64x2_sub(res, eps));
+                let clamped = f64x2_max(ceiled, zero);
                 s[a] = f64x2_extract_lane::<0>(clamped) as i32;
                 s[a + 1] = f64x2_extract_lane::<1>(clamped) as i32;
             }
@@ -32,7 +34,7 @@ impl EffectiveChefTech {
         {
             for a in 0..6 {
                 let v = (chef.tech[a] + se.tech_add[a]) * (1.0 + se.tech_pct[a]);
-                s[a] = if v > 0.0 { v as i32 } else { 0 };
+                s[a] = if v > 0.0 { (v - 1e-9).ceil() as i32 } else { 0 };
             }
         }
         Self { s }
@@ -114,19 +116,20 @@ fn base_price_add_inline(se: &SkillEffect, sm: u8, flav: u8, tm: u8) -> f64 {
     add
 }
 
-/// Computes `(single_price, effective_base_price, ratio)` given an already-known `ratio` (0..=5).
-/// Eliminates all integer divisions when testing equips that don't modify chef technique!
+/// Computes `(single_price, effective_base_price, mult, ratio)` given an already-known `ratio` (0..=5)
+/// plus an optional `extra_buff` merged into the buff layer before ceil.
 #[inline(always)]
-pub fn cal_price_and_base_with_ratio(
+pub fn cal_price_base_mult_with_ratio_extra(
     chef: &ChefData,
     se: &SkillEffect,
     recipes: &RecipeSoA,
     r: usize,
     count: i32,
     ratio: usize,
-) -> (i32, f64, usize) {
+    extra_buff: f64,
+) -> (i32, f64, f64, usize) {
     if ratio == 0 {
-        return (0, 0.0, 0);
+        return (0, 0.0, 0.0, 0);
     }
     let quality_add_q = QUALITY_ADD[ratio];
 
@@ -136,14 +139,14 @@ pub fn cal_price_and_base_with_ratio(
     }
     if se.excess_num_len > 0 {
         for j in 0..(se.excess_num_len as usize) {
-            if (se.excess_num[j].0 as i32) >= count {
+            if count >= (se.excess_num[j].0 as i32) {
                 quality_add_s += se.excess_num[j].1;
             }
         }
     }
     if se.fewer_num_len > 0 {
         for j in 0..(se.fewer_num_len as usize) {
-            if (se.fewer_num[j].0 as i32) <= count {
+            if count <= (se.fewer_num[j].0 as i32) {
                 quality_add_s += se.fewer_num[j].1;
             }
         }
@@ -157,6 +160,12 @@ pub fn cal_price_and_base_with_ratio(
     quality_add_s += skill_add_inline(se, sm, flav, tm);
 
     let mut price = unsafe { *recipes.price.get_unchecked(r) };
+    if se.base_price_abs != 0.0 {
+        price += se.base_price_abs;
+    }
+    if se.base_rarity_abs[rar] != 0.0 {
+        price += se.base_rarity_abs[rar];
+    }
     let mut base_price_add = base_price_add_inline(se, sm, flav, tm) + se.base_rarity[rar];
     for tier in 0..=ratio {
         base_price_add += se.base_excess_rank[tier];
@@ -169,13 +178,7 @@ pub fn cal_price_and_base_with_ratio(
         }
     }
     if base_price_add != 0.0 {
-        price = ((price * (1.0 + base_price_add)) as i32) as f64;
-    }
-    if se.base_price_abs != 0.0 {
-        price += se.base_price_abs;
-    }
-    if se.base_rarity_abs[rar] != 0.0 {
-        price += se.base_rarity_abs[rar];
+        price = (price * (1.0 + base_price_add) + 1e-9).floor();
     }
 
     let mult = unsafe { *recipes.base_plus_reward.get_unchecked(r) }
@@ -183,9 +186,41 @@ pub fn cal_price_and_base_with_ratio(
         + quality_add_q
         + quality_add_s
         + recipes.use_all_by_rarity[rar]
-        + se.rarity[rar];
-    let sp = (price * mult).ceil() as i32;
+        + se.rarity[rar]
+        + extra_buff;
+    let sp = ((price * mult - 1e-9).ceil()) as i32;
+    (sp, price, mult, ratio)
+}
+
+/// Computes `(single_price, effective_base_price, ratio)` given an already-known `ratio` (0..=5)
+/// plus an optional `extra_buff` (e.g. price-amber % + condiment %) merged into the buff layer before ceil!
+#[inline(always)]
+pub fn cal_price_and_base_with_ratio_extra(
+    chef: &ChefData,
+    se: &SkillEffect,
+    recipes: &RecipeSoA,
+    r: usize,
+    count: i32,
+    ratio: usize,
+    extra_buff: f64,
+) -> (i32, f64, usize) {
+    let (sp, price, _, ratio) =
+        cal_price_base_mult_with_ratio_extra(chef, se, recipes, r, count, ratio, extra_buff);
     (sp, price, ratio)
+}
+
+/// Computes `(single_price, effective_base_price, ratio)` given an already-known `ratio` (0..=5).
+/// Eliminates all integer divisions when testing equips that don't modify chef technique!
+#[inline(always)]
+pub fn cal_price_and_base_with_ratio(
+    chef: &ChefData,
+    se: &SkillEffect,
+    recipes: &RecipeSoA,
+    r: usize,
+    count: i32,
+    ratio: usize,
+) -> (i32, f64, usize) {
+    cal_price_and_base_with_ratio_extra(chef, se, recipes, r, count, ratio, 0.0)
 }
 
 /// Computes `(single_price, effective_base_price, ratio)` with 100% IEEE-754 parity to JS `calSinglePriceEnhanced`!
@@ -212,7 +247,7 @@ pub fn cal_full_proxy_with_ratio(
     ratio: usize,
     enable_disk: bool,
     enable_cond: bool,
-    best_cond_bonus: &[f32],
+    best_cond_bonus: &[f64],
     disk_level: i16,
 ) -> i32 {
     let (sp, eff_base, ratio) = cal_price_and_base_with_ratio(chef, se, recipes, r, count, ratio);
@@ -243,7 +278,7 @@ pub fn cal_single_price(
 pub fn approx_post_mult(
     enable_disk: bool,
     enable_cond: bool,
-    best_cond_bonus: &[f32],
+    best_cond_bonus: &[f64],
     r: usize,
     ratio: usize,
     disk_level: i16,
@@ -275,7 +310,7 @@ pub fn cal_full_proxy_single_price_fast(
     count: i32,
     enable_disk: bool,
     enable_cond: bool,
-    best_cond_bonus: &[f32],
+    best_cond_bonus: &[f64],
     disk_level: i16,
 ) -> i32 {
     let (sp, eff_base, ratio) = cal_price_and_base_fast(chef, se, eff_tech, recipes, r, count);
@@ -300,7 +335,7 @@ pub fn fill_team_price_matrix(
     use_proxy: bool,
     enable_disk: bool,
     enable_cond: bool,
-    best_cond_bonus: &[f32],
+    best_cond_bonus: &[f64],
     disk_levels: [i16; 3],
     out_p: &mut [i32],
 ) {

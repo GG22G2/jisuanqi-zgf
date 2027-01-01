@@ -37,45 +37,49 @@ export class Calculator {
      * @param {CalRecipe} recipe
      * @return {double}
      */
-    qualityAddNoEquip(chef, effect, recipe) {
+    qualityRatioNoEquip(chef, effect, recipe) {
         let ratio = 5, t, s;
         if (recipe.bake !== 0) {
             s = (chef.bake + effect.bake) * (1 + effect.bakePercent);
-            s = s > 0 ? (s | 0) : 0;
+            s = s > 0 ? Math.ceil(s - 1e-9) : 0;
             t = (s / recipe.bake) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.boil !== 0) {
             s = (chef.boil + effect.boil) * (1 + effect.boilPercent);
-            s = s > 0 ? (s | 0) : 0;
+            s = s > 0 ? Math.ceil(s - 1e-9) : 0;
             t = (s / recipe.boil) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.stirfry !== 0) {
             s = (chef.stirfry + effect.stirfry) * (1 + effect.stirfryPercent);
-            s = s > 0 ? (s | 0) : 0;
+            s = s > 0 ? Math.ceil(s - 1e-9) : 0;
             t = (s / recipe.stirfry) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.knife !== 0) {
             s = (chef.knife + effect.knife) * (1 + effect.knifePercent);
-            s = s > 0 ? (s | 0) : 0;
+            s = s > 0 ? Math.ceil(s - 1e-9) : 0;
             t = (s / recipe.knife) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.fry !== 0) {
             s = (chef.fry + effect.fry) * (1 + effect.fryPercent);
-            s = s > 0 ? (s | 0) : 0;
+            s = s > 0 ? Math.ceil(s - 1e-9) : 0;
             t = (s / recipe.fry) | 0;
             ratio = t < ratio ? t : ratio;
         }
         if (recipe.steam !== 0) {
             s = (chef.steam + effect.steam) * (1 + effect.steamPercent);
-            s = s > 0 ? (s | 0) : 0;
+            s = s > 0 ? Math.ceil(s - 1e-9) : 0;
             t = (s / recipe.steam) | 0;
             ratio = t < ratio ? t : ratio;
         }
-        return this.qualityAdd[(ratio | 0)];
+        return ratio < 0 ? 0 : (ratio > 5 ? 5 : (ratio | 0));
+    }
+
+    qualityAddNoEquip(chef, effect, recipe) {
+        return this.qualityAdd[this.qualityRatioNoEquip(chef, effect, recipe)];
     }
 
 
@@ -225,14 +229,13 @@ export class Calculator {
         }
 
         //根据份数生效的技能
-        //todo 这个不确定是不是加在这里
         if (skillEffect.excessCookbookNum.length > 0) {
             let excessCookbookNumArr = skillEffect.excessCookbookNum;
             for (let j = 0; j < excessCookbookNumArr.length; j++) {
                 let excessCookbookNum = excessCookbookNumArr[j];
                 let count = excessCookbookNum[0];
                 let value = excessCookbookNum[1];
-                if (count >= ownRecipe.count) {
+                if (ownRecipe.count >= count) {
                     qualityAddS += value;
                 }
             }
@@ -244,7 +247,7 @@ export class Calculator {
                 let fewerCookbookNum = fewerCookbookNumArr[j];
                 let count = fewerCookbookNum[0];
                 let value = fewerCookbookNum[1];
-                if (count <= ownRecipe.count) {
+                if (ownRecipe.count <= count) {
                     qualityAddS += value;
                 }
             }
@@ -256,12 +259,17 @@ export class Calculator {
         //基础售价的加成
         let basePriceAdd = this.basePriceAdd(skillEffect, ownRecipe) + baseRarity[ownRecipe.rarity];
 
-
-        if (basePriceAdd!==0){
-            price = (price * (1 + basePriceAdd)) | 0;
+        if (skillEffect.basePriceAbs) {
+            price += skillEffect.basePriceAbs;
+        }
+        if (skillEffect.baseRarityAbs && skillEffect.baseRarityAbs[ownRecipe.rarity]) {
+            price += skillEffect.baseRarityAbs[ownRecipe.rarity];
+        }
+        if (basePriceAdd !== 0) {
+            price = Math.floor(price * (1 + basePriceAdd) + 1e-9);
         }
 
-        return Math.ceil(price * (this.base + this.recipeReward[ownRecipe.recipeId] + sexAdd + qualityAddQ + qualityAddS + this.useAll[ownRecipe.rarity] + rarity[ownRecipe.rarity])) | 0;
+        return Math.ceil(price * (this.base + this.recipeReward[ownRecipe.recipeId] + sexAdd + qualityAddQ + qualityAddS + this.useAll[ownRecipe.rarity] + rarity[ownRecipe.rarity]) - 1e-9) | 0;
     }
 
 

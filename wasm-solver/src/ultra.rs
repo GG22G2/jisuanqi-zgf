@@ -1,18 +1,18 @@
 use crate::disk_cond::{
-    optimize_disk_for_single_chef, solve_condiments_1_per_chef, DiskResult, AMBER_ID_XIFENG,
+    optimize_disk_for_single_chef, solve_condiments_1_per_chef_exact, DiskResult, AMBER_ID_XIFENG,
     SUIT_ALL_SKILL, SUIT_ENHANCE, SUIT_RANK,
 };
 use crate::equip_exact::optimize_equips_exact_joint;
 use crate::price::{
     cal_full_proxy_single_price_fast, cal_price_and_base_fast, fill_team_price_matrix,
-    quality_ratio_fast, EffectiveChefTech,
+    EffectiveChefTech,
 };
 use crate::qty_bb::{
     best_assign_9_to_3_chefs, fast_can_beat_target_ex, optimize_quantities, PARTITIONS_280, PERMS_6,
 };
 use crate::stage2::{
-    apply_equip_ops, build_coupled_ses, evaluate_full_team_ex, fill_self_lim, pick_equips,
-    FullTeamEval,
+    apply_equip_ops, build_coupled_ses, compute_rec9_skill_counts_and_same, count_ranks_from_tech,
+    evaluate_full_team_ex, fill_self_lim, pick_equips, FullTeamEval,
 };
 use crate::types::{
     SkillEffect, SolverState, OP_BASE_FLAVOR, OP_BASE_PRICE_ABS, OP_BASE_PRICE_PCT,
@@ -128,35 +128,23 @@ impl UltraTeam {
     /// Strictly compute coupled SkillEffects + equipped SkillEffects for (rec9, eq_ids).
     fn compute_exact_ses(&self, state: &SolverState, rec9: &[usize; 9], eq_ids: [i32; 3]) -> ([SkillEffect; 3], [SkillEffect; 3]) {
         if !self.has_any_cond_aura {
-            let coupled = build_coupled_ses(state, self.team, [0, 0, 0], [0, 0, 0], 0);
+            let coupled = build_coupled_ses(state, self.team, [[0; 6]; 3], [0, 0, 0], [0; 6]);
             let f_ses = self.apply_equip_ids(state, &coupled, eq_ids);
             return (coupled, f_ses);
         }
-        let mut coupled = build_coupled_ses(state, self.team, [3, 3, 3], [1, 1, 1], 4);
+        let (skill_cnt, same_skill) = compute_rec9_skill_counts_and_same(&state.recipes, rec9);
+        let mut coupled = build_coupled_ses(state, self.team, [[3; 6]; 3], same_skill, skill_cnt);
         let mut f_ses = self.apply_equip_ids(state, &coupled, eq_ids);
         // 2-step fixed-point verification so conditional triggers are 100% self-consistent
         for _ in 0..2 {
-            let mut per_rank = [0i32; 3];
-            let mut same_skill = [0i32; 3];
-            let mut steam_cnt = 0i32;
+            let mut per_rank = [[0i32; 6]; 3];
             for k in 0..3 {
                 let ch = &state.chefs[self.team[k]];
                 let eff_t = EffectiveChefTech::from(ch, &f_ses[k]);
-                let mut common_mask = 0b111111u8;
-                for j in 0..3 {
-                    let r = rec9[k * 3 + j];
-                    let sm = state.recipes.skill_mask[r];
-                    if (sm & 32) != 0 {
-                        steam_cnt += 1;
-                    }
-                    common_mask &= sm;
-                    if quality_ratio_fast(&eff_t, &state.recipes, r) >= 4 {
-                        per_rank[k] += 1;
-                    }
-                }
-                same_skill[k] = if common_mask != 0 { 1 } else { 0 };
+                let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+                per_rank[k] = count_ranks_from_tech(&state.recipes, &eff_t, &recs3);
             }
-            coupled = build_coupled_ses(state, self.team, per_rank, same_skill, steam_cnt);
+            coupled = build_coupled_ses(state, self.team, per_rank, same_skill, skill_cnt);
             f_ses = self.apply_equip_ids(state, &coupled, eq_ids);
         }
         (coupled, f_ses)
@@ -182,14 +170,16 @@ impl UltraTeam {
         state: &SolverState,
         rec9: &[usize; 9],
         eq_ids: [i32; 3],
-        f_ses: &[SkillEffect; 3],
+        init_f_ses: &[SkillEffect; 3],
         ux: [u8; 3],
         usuit: [Option<u8>; 3],
         q_nodes: i32,
         p_scratch: &mut [i32],
     ) -> Option<FullTeamEval> {
+        let mut f_ses = *init_f_ses;
         let [c0, c1, c2] = self.team;
         let ch3 = [&state.chefs[c0], &state.chefs[c1], &state.chefs[c2]];
+        let has_any_per_rank = ch3[0].has_per_rank || ch3[1].has_per_rank || ch3[2].has_per_rank;
         let eff_t3 = [
             EffectiveChefTech::from(ch3[0], &f_ses[0]),
             EffectiveChefTech::from(ch3[1], &f_ses[1]),
@@ -230,7 +220,7 @@ impl UltraTeam {
         let mut sl_bon = [0i32; 9];
         fill_self_lim(
             &state.recipes,
-            f_ses,
+            &f_ses,
             rec9,
             if enable_disk { Some(bon) } else { None },
             &mut sl_bon,
@@ -315,6 +305,68 @@ impl UltraTeam {
                 d_res_out[k] = Some(dr);
             }
             s_after_disk = tot;
+
+            // PerRank post-disk fixed-point closure (includes 全技法 suit & red skill% ambers!)
+            if has_any_per_rank {
+                let (skill_cnt, same_skill) = compute_rec9_skill_counts_and_same(&state.recipes, rec9);
+                let mut cur_pr = [[0i32; 6]; 3];
+                for k in 0..3 {
+                    let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+                    cur_pr[k] = count_ranks_from_tech(&state.recipes, &eff_t3[k], &recs3);
+                }
+                for _fp in 0..2 {
+                    let mut post_pr = [[0i32; 6]; 3];
+                    for k in 0..3 {
+                        let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+                        post_pr[k] = count_ranks_from_tech(&state.recipes, &d_res_out[k].as_ref().unwrap().final_eff_tech, &recs3);
+                    }
+                    if post_pr == cur_pr {
+                        break;
+                    }
+                    cur_pr = post_pr;
+                    let rebuilt_c = build_coupled_ses(state, self.team, cur_pr, same_skill, skill_cnt);
+                    f_ses = self.apply_equip_ids(state, &rebuilt_c, eq_ids);
+                    let mut tot2 = 0i32;
+                    for k in 0..3 {
+                        let max_lv = self.disk_max_lv[k];
+                        let extra_lv = self.disk_extra_lv[k];
+                        let orig_slots = self.disk_slots3[k];
+                        let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+                        let q3 = [qty9[k * 3], qty9[k * 3 + 1], qty9[k * 3 + 2]];
+                        let x_cnt = ux[k];
+                        let mut adj_slots = [0u8; 4];
+                        let mut adj_len = 0usize;
+                        let mut rem = x_cnt;
+                        for &col in &orig_slots {
+                            if col == 2 && rem > 0 { rem -= 1; continue; }
+                            adj_slots[adj_len] = col;
+                            adj_len += 1;
+                        }
+                        if rem == 0 { adj_slots[adj_len] = 0; adj_len += 1; }
+                        let mut dr = optimize_disk_for_single_chef(
+                            ch3[k], &f_ses[k], &adj_slots[..adj_len], max_lv, &state.recipes,
+                            &recs3, &q3, &state.price_ambers, &state.skill_ambers,
+                            usuit[k], extra_lv, true,
+                        )?;
+                        if x_cnt > 0 {
+                            for x in 0..x_cnt {
+                                let idx = dr.slot_len as usize;
+                                if idx < 4 {
+                                    dr.amber_ids[idx] = AMBER_ID_XIFENG;
+                                    dr.slot_colors[idx] = if x < self.disk_green_cnt[k] { 2 } else { 0 };
+                                    dr.slot_len += 1;
+                                }
+                            }
+                        }
+                        tot2 += dr.total_score;
+                        bs9[k * 3] = dr.base_scores3[0];
+                        bs9[k * 3 + 1] = dr.base_scores3[1];
+                        bs9[k * 3 + 2] = dr.base_scores3[2];
+                        d_res_out[k] = Some(dr);
+                    }
+                    s_after_disk = tot2;
+                }
+            }
         } else {
             for i in 0..9 {
                 let k = i / 3;
@@ -343,11 +395,15 @@ impl UltraTeam {
         }
 
         let (c_gain_tot, chef_cond_ids, cond_gains9) = if state.cfg.enable_condiment && state.cond_k > 0 {
-            solve_condiments_1_per_chef(
+            solve_condiments_1_per_chef_exact(
                 state.cond_k,
-                self.r_cnt,
+                &state.recipes,
                 &state.cond_bonus,
+                ch3,
+                &f_ses,
+                &d_res_out,
                 rec9,
+                &qty9,
                 &bs9,
                 state.cfg.unique_condiment,
             )
@@ -1139,7 +1195,7 @@ impl UltraTeam {
                 continue;
             }
             // Optimistic coupled_ses with SameSkill = 1 for chef k
-            let opt_coupled = build_coupled_ses(state, self.team, [3, 3, 3], [1, 1, 1], 4);
+            let opt_coupled = build_coupled_ses(state, self.team, [[3; 6]; 3], [1, 1, 1], [4; 6]);
             let opt_f_ses = self.apply_equip_ids(state, &opt_coupled, best_ev.equip_ids);
             let eff_t = EffectiveChefTech::from(ch3[k], &opt_f_ses[k]);
 

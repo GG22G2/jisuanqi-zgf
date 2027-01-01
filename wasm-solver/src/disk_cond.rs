@@ -1,4 +1,6 @@
-use crate::price::{cal_price_and_base_fast, EffectiveChefTech};
+use crate::price::{
+    cal_price_base_mult_with_ratio_extra, quality_ratio_fast, EffectiveChefTech,
+};
 use crate::types::{ChefData, PriceAmber, RecipeSoA, SkillAmber, SkillEffect};
 
 pub const SUIT_RANK: u8 = 0;      // 品级至上
@@ -24,6 +26,9 @@ pub struct DiskResult {
     pub amber_ids: [u16; 4],
     pub base_scores3: [f64; 3],
     pub dish_totals3: [i32; 3],
+    pub eff_base3: [f64; 3],
+    pub mult_with_amber3: [f64; 3],
+    pub final_eff_tech: EffectiveChefTech,
     pub any_sub_max_rank: bool,
 }
 
@@ -35,6 +40,7 @@ fn eval_price_amber_gain_per_dish(
     recs3: &[usize; 3],
     base_scores3: &[f64; 3],
     mut out3: Option<&mut [f64; 3]>,
+    mut out_pct3: Option<&mut [f64; 3]>,
 ) -> f64 {
     let mut gain = 0.0;
     let lv_m1 = (eff_lv - 1) as f64;
@@ -61,6 +67,9 @@ fn eval_price_amber_gain_per_dish(
                 gain += g;
                 if let Some(ref mut o) = out3 {
                     o[d] += g;
+                }
+                if let Some(ref mut op) = out_pct3 {
+                    op[d] += pct;
                 }
             }
         }
@@ -140,21 +149,24 @@ pub fn optimize_disk_for_single_chef(
             let eff_tech = EffectiveChefTech::from(chef, &se_test);
             let mut base_total = 0i32;
             let mut base_scores3 = [0.0f64; 3];
-            let mut dish_base_totals3 = [0.0f64; 3];
+            let mut eff_base3 = [0.0f64; 3];
+            let mut base_mult3 = [0.0f64; 3];
             let mut any_sub_max_rank = false;
 
             for d in 0..3 {
-                let (sp, eff_base, ratio) =
-                    cal_price_and_base_fast(chef, &se_test, &eff_tech, recipes, recs3[d], qty3[d]);
+                let ratio = quality_ratio_fast(&eff_tech, recipes, recs3[d]);
                 if ratio == 0 {
                     return None;
                 }
                 if ratio < 5 {
                     any_sub_max_rank = true;
                 }
-                let dt = sp * qty3[d];
-                base_total += dt;
-                dish_base_totals3[d] = dt as f64;
+                let (sp, eff_base, mult, _) = cal_price_base_mult_with_ratio_extra(
+                    chef, &se_test, recipes, recs3[d], qty3[d], ratio, 0.0,
+                );
+                eff_base3[d] = eff_base;
+                base_mult3[d] = mult;
+                base_total += sp * qty3[d];
                 base_scores3[d] = eff_base * (qty3[d] as f64);
             }
 
@@ -175,6 +187,7 @@ pub fn optimize_disk_for_single_chef(
                         recipes,
                         recs3,
                         &base_scores3,
+                        None,
                         None,
                     );
                     if g > bg {
@@ -197,15 +210,13 @@ pub fn optimize_disk_for_single_chef(
                 best_wild_col = 3;
             }
 
-            let mut amber_price_gain = 0.0f64;
-            let mut dish_amber_gain3 = [0.0f64; 3];
+            let mut amber_pct3 = [0.0f64; 3];
             for s in 0..slot_len {
                 if used_mask[s] {
                     continue;
                 }
                 let col = slot_colors[s] as usize;
                 let src_col = if col == 0 { best_wild_col } else { col };
-                amber_price_gain += best_gain[src_col];
                 chosen_ids[s] = best_id[src_col];
                 let ai = best_idx[src_col];
                 if ai != usize::MAX {
@@ -215,28 +226,26 @@ pub fn optimize_disk_for_single_chef(
                         recipes,
                         recs3,
                         &base_scores3,
-                        Some(&mut dish_amber_gain3),
+                        None,
+                        Some(&mut amber_pct3),
                     );
                 }
             }
 
-            let total_score = js_round((base_total as f64) + amber_price_gain);
-            let mut dish_totals3 = [
-                js_round(dish_base_totals3[0] + dish_amber_gain3[0]),
-                js_round(dish_base_totals3[1] + dish_amber_gain3[1]),
-                js_round(dish_base_totals3[2] + dish_amber_gain3[2]),
-            ];
-            let residual = total_score - (dish_totals3[0] + dish_totals3[1] + dish_totals3[2]);
-            if residual != 0 {
-                let mut best_d = 0usize;
-                if dish_totals3[1] > dish_totals3[best_d] { best_d = 1; }
-                if dish_totals3[2] > dish_totals3[best_d] { best_d = 2; }
-                dish_totals3[best_d] += residual;
+            // Exact buff-layer scoring: 1 mul + ceil per dish using cached (eff_base3, base_mult3)!
+            let mut dish_totals3 = [0i32; 3];
+            let mut mult_with_amber3 = [0.0f64; 3];
+            for d in 0..3 {
+                let m = base_mult3[d] + amber_pct3[d];
+                mult_with_amber3[d] = m;
+                let sp_amb = ((eff_base3[d] * m - 1e-9).ceil()) as i32;
+                dish_totals3[d] = sp_amb * qty3[d];
             }
+            let total_score = dish_totals3[0] + dish_totals3[1] + dish_totals3[2];
 
             Some(DiskResult {
                 total_score,
-                amber_price_gain: js_round(amber_price_gain),
+                amber_price_gain: total_score - base_total,
                 suit_id,
                 max_level,
                 eff_lv,
@@ -245,6 +254,9 @@ pub fn optimize_disk_for_single_chef(
                 amber_ids: chosen_ids,
                 base_scores3,
                 dish_totals3,
+                eff_base3,
+                mult_with_amber3,
+                final_eff_tech: eff_tech,
                 any_sub_max_rank,
             })
         };
@@ -335,7 +347,7 @@ pub fn optimize_disk_for_single_chef(
 pub fn solve_condiments_1_per_chef(
     cond_k: usize,
     r_cnt: usize,
-    cond_bonus: &[f32],
+    cond_bonus: &[f64],
     rec9: &[usize; 9],
     bs9: &[f64; 9],
     unique_condiment: bool,
@@ -425,6 +437,176 @@ pub fn solve_condiments_1_per_chef(
             if gi > 0 {
                 gains9[k * 3 + j] = gi;
                 total_gain += gi;
+            }
+        }
+    }
+
+    (total_gain, chef_cids, gains9)
+}
+
+/// Strictly 1 condiment per chef with 100% EXACT buff-layer ceil scoring!
+/// Merges `amber_pct + cond_bonus` into the dish buff multiplier before single-dish `ceil`,
+/// ensuring `single_price * qty == dish_pre_cond + cond_gain` with zero rounding drift!
+pub fn solve_condiments_1_per_chef_exact(
+    cond_k: usize,
+    recipes: &RecipeSoA,
+    cond_bonus: &[f64],
+    ch3: [&ChefData; 3],
+    f_ses: &[SkillEffect; 3],
+    d_res_out: &[Option<DiskResult>; 3],
+    rec9: &[usize; 9],
+    qty9: &[i32; 9],
+    bs9: &[f64; 9],
+    unique_condiment: bool,
+) -> (i32, [i16; 3], [i32; 9]) {
+    let r_cnt = recipes.r_count;
+    if cond_k == 0 || cond_bonus.is_empty() {
+        return (0, [-1; 3], [0; 9]);
+    }
+
+    #[derive(Copy, Clone)]
+    struct ApproxCand {
+        cid: i16,
+        gain: f64,
+    }
+    #[derive(Copy, Clone)]
+    struct ExactCand {
+        cid: i16,
+        gain: i32,
+        g: [i32; 3],
+    }
+
+    let mut top5 = [[ExactCand { cid: -1, gain: 0, g: [0; 3] }; 5]; 3];
+    let mut top_len = [1usize; 3];
+
+    for k in 0..3 {
+        let r0 = rec9[k * 3];
+        let r1 = rec9[k * 3 + 1];
+        let r2 = rec9[k * 3 + 2];
+        let bs0 = bs9[k * 3];
+        let bs1 = bs9[k * 3 + 1];
+        let bs2 = bs9[k * 3 + 2];
+
+        // Screen top-5 candidate condiments via fast linear proxy
+        let mut approx = [ApproxCand { cid: -1, gain: 0.0 }; 5];
+        let mut a_len = 1usize; // index 0 = -1 (no condiment)
+        for cid in 0..cond_k {
+            let off = cid * r_cnt;
+            let g_sum = bs0 * (unsafe { *cond_bonus.get_unchecked(off + r0) } as f64)
+                + bs1 * (unsafe { *cond_bonus.get_unchecked(off + r1) } as f64)
+                + bs2 * (unsafe { *cond_bonus.get_unchecked(off + r2) } as f64);
+            if a_len < 5 || g_sum > approx[a_len - 1].gain {
+                let mut pos = if a_len < 5 {
+                    a_len += 1;
+                    a_len - 1
+                } else {
+                    4
+                };
+                while pos > 0 && g_sum > approx[pos - 1].gain {
+                    approx[pos] = approx[pos - 1];
+                    pos -= 1;
+                }
+                approx[pos] = ApproxCand { cid: cid as i16, gain: g_sum };
+            }
+        }
+
+        // Exact buff-layer evaluation for each of the top-5 candidates (zero SkillEffect recomputation!)
+        let (eff_base3, mult3, pre3) = if let Some(ref dr) = d_res_out[k] {
+            (dr.eff_base3, dr.mult_with_amber3, dr.dish_totals3)
+        } else {
+            let eff_t = EffectiveChefTech::from(ch3[k], &f_ses[k]);
+            let mut eb = [0.0f64; 3];
+            let mut bm = [0.0f64; 3];
+            let mut pre = [0i32; 3];
+            for j in 0..3 {
+                let idx = k * 3 + j;
+                let r = rec9[idx];
+                let q = qty9[idx];
+                let ratio = quality_ratio_fast(&eff_t, recipes, r);
+                let (sp, e_b, m, _) = cal_price_base_mult_with_ratio_extra(
+                    ch3[k], &f_ses[k], recipes, r, q, ratio, 0.0,
+                );
+                eb[j] = e_b;
+                bm[j] = m;
+                pre[j] = sp * q;
+            }
+            (eb, bm, pre)
+        };
+
+        let mut e_len = 0usize;
+        for ai in 0..a_len {
+            let cid = approx[ai].cid;
+            let cand = if cid < 0 {
+                ExactCand { cid: -1, gain: 0, g: [0; 3] }
+            } else {
+                let off = (cid as usize) * r_cnt;
+                let mut g = [0i32; 3];
+                let mut sum = 0i32;
+                for j in 0..3 {
+                    let idx = k * 3 + j;
+                    let r = rec9[idx];
+                    let q = qty9[idx];
+                    let cb = unsafe { *cond_bonus.get_unchecked(off + r) };
+                    if cb > 0.0 && eff_base3[j] > 0.0 {
+                        let sp_final = ((eff_base3[j] * (mult3[j] + cb) - 1e-9).ceil()) as i32;
+                        let diff = sp_final * q - pre3[j];
+                        if diff > 0 {
+                            g[j] = diff;
+                            sum += diff;
+                        }
+                    }
+                }
+                ExactCand { cid, gain: sum, g }
+            };
+            let mut pos = e_len;
+            e_len += 1;
+            while pos > 0 && cand.gain > top5[k][pos - 1].gain {
+                top5[k][pos] = top5[k][pos - 1];
+                pos -= 1;
+            }
+            top5[k][pos] = cand;
+        }
+        top_len[k] = e_len;
+    }
+
+    let mut chosen = [top5[0][0], top5[1][0], top5[2][0]];
+    if unique_condiment {
+        let mut best_sum = -1i32;
+        for ia in 0..top_len[0] {
+            let a = top5[0][ia];
+            for ib in 0..top_len[1] {
+                let b = top5[1][ib];
+                if a.cid >= 0 && b.cid == a.cid {
+                    continue;
+                }
+                for ic in 0..top_len[2] {
+                    let c = top5[2][ic];
+                    if c.cid >= 0 && (c.cid == a.cid || c.cid == b.cid) {
+                        continue;
+                    }
+                    let s = a.gain + b.gain + c.gain;
+                    if s > best_sum {
+                        best_sum = s;
+                        chosen = [a, b, c];
+                    }
+                }
+            }
+        }
+    }
+
+    let mut total_gain = 0i32;
+    let mut chef_cids = [-1i16; 3];
+    let mut gains9 = [0i32; 9];
+    for k in 0..3 {
+        let pick = chosen[k];
+        if pick.cid < 0 {
+            continue;
+        }
+        chef_cids[k] = pick.cid;
+        for j in 0..3 {
+            if pick.g[j] > 0 {
+                gains9[k * 3 + j] = pick.g[j];
+                total_gain += pick.g[j];
             }
         }
     }

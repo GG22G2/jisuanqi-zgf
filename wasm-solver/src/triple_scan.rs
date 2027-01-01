@@ -495,11 +495,7 @@ pub fn scan_triples_range(
                     }
                 }
                 pair_mat_red = pmr;
-                // Compute coupled SEs of (c0, c1) mutually buffing each other (ignoring c2)
-                let dummy_team = [c0, c1, c0];
-                let raw_ses = build_coupled_ses(state, dummy_team, [3, 3, 0], [1, 1, 0], if pair_has_steam { 5 } else { 0 });
-                // Wait: dummy_team[2]=c0 would double-apply c0's partial to c1! Compute clean 2-chef mutual SEs directly:
-                let _ = raw_ses;
+                // Compute clean 2-chef mutual SEs directly (c0 & c1 mutually buffing each other)
                 for slot in 0..2 {
                     let ci = if slot == 0 { c0 } else { c1 };
                     let oi = if slot == 0 { c1 } else { c0 };
@@ -672,7 +668,7 @@ pub fn scan_triples_range(
                 let mut best_ord_team = [c0, c1, c2];
                 for oi in 0..ord_len {
                     let (tm, idxs) = orders[oi];
-                    let mut ses = build_coupled_ses(state, tm, [3, 3, 3], [1, 1, 1], if has_steam { 5 } else { 0 });
+                    let mut ses = build_coupled_ses(state, tm, [[3; 6]; 3], [1, 1, 1], if has_steam { [5; 6] } else { [0; 6] });
                     if enable_equip {
                         for k in 0..3 {
                             let eqi = best_eq_idx[idxs[k]];

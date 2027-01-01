@@ -27,6 +27,7 @@ pub const OP_BASE_FEWER_NUM: u8 = 18;
 pub struct EffectOp {
     pub kind: u8,
     pub is_pct: u8,
+    pub cond_val: u8,
     pub param: i16,
     pub tag_mask: u64,
     pub raw_val: f64,
@@ -89,13 +90,18 @@ impl SkillEffect {
 
     #[inline(always)]
     pub fn apply_op(&mut self, op: &EffectOp, chef_tag_mask: u64, scale: i32) {
+        self.apply_op_f64(op, chef_tag_mask, scale as f64);
+    }
+
+    #[inline(always)]
+    pub fn apply_op_f64(&mut self, op: &EffectOp, chef_tag_mask: u64, scale: f64) {
         if op.tag_mask != 0 && (chef_tag_mask & op.tag_mask) == 0 {
             return;
         }
         let v = if op.is_pct != 0 {
-            (op.raw_val * (scale as f64)) / 100.0
+            (op.raw_val * scale) / 100.0
         } else {
-            op.raw_val * (scale as f64)
+            op.raw_val * scale
         };
         let idx = op.param as usize;
         match op.kind {
@@ -190,7 +196,7 @@ pub struct ChefData {
     pub tag_mask: u64,
     pub sex_add: f64,   // precomputed sexAdd from tags & calculator.sexReward
     pub rarity: u8,
-    pub double_equip: bool,
+    pub equip_mult: f64,
     pub amber_level_bonus: i16,
     pub disk_max_level: i16,
     pub disk_slots: [u8; 3], // real 3 color slots (1=Red, 2=Green, 3=Blue)
@@ -215,6 +221,8 @@ pub struct ChefData {
     pub partial_mat_red: [i8; 47],
     pub has_mat_red: bool,
     pub has_cond_aura: bool,
+    pub has_per_rank: bool,
+    pub partial_per_rank_tier: u8, // primary tier threshold (4 or 5) for partial_per_rank
 }
 
 #[derive(Clone, Debug)]
@@ -302,8 +310,8 @@ pub struct SolverState {
     pub price_ambers: [Vec<PriceAmber>; 4], // index 1, 2, 3
     pub skill_ambers: Vec<SkillAmber>,
     pub cond_k: usize,
-    pub cond_bonus: Vec<f32>, // K * R
-    pub best_cond_bonus: Vec<f32>, // R
+    pub cond_bonus: Vec<f64>, // K * R
+    pub best_cond_bonus: Vec<f64>, // R
     // Precomputed Stage 0/1 base price matrix (C * R)
     pub base_p: Vec<i32>,
     // Reusable scratch buffers for Stage 2 (zero-alloc across team evaluations!)
@@ -374,10 +382,11 @@ impl<'a> Cursor<'a> {
     fn read_op(&mut self) -> EffectOp {
         let kind = self.read_u8();
         let is_pct = self.read_u8();
+        let cond_val = self.read_u8();
         let param = self.read_i16();
         let tag_mask = self.read_u64();
         let raw_val = self.read_f64();
-        EffectOp { kind, is_pct, param, tag_mask, raw_val }
+        EffectOp { kind, is_pct, cond_val, param, tag_mask, raw_val }
     }
     fn read_skill_effect(&mut self) -> SkillEffect {
         let mut se = SkillEffect::zero();
@@ -504,7 +513,8 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
         let ctag_mask = cur.read_u64();
         let sex_add = cur.read_f64();
         let crarity = cur.read_u8();
-        let double_equip = cur.read_u8() != 0;
+        let _pad_eq = cur.read_u8();
+        let equip_mult = cur.read_f64();
         let amber_level_bonus = cur.read_i16();
         let disk_max_level = cur.read_i16();
         let ds0 = cur.read_u8();
@@ -559,8 +569,14 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
             }
         }
 
-        let has_cond_aura = self_per_rank_len > 0
-            || partial_per_rank_len > 0
+        let has_per_rank = self_per_rank_len > 0 || partial_per_rank_len > 0;
+        let partial_per_rank_tier = if partial_per_rank_len > 0 {
+            let t = aura_ops[partial_per_rank_start as usize].cond_val;
+            if t >= 1 && t <= 5 { t } else { 4 }
+        } else {
+            4
+        };
+        let has_cond_aura = has_per_rank
             || same_skill_len > 0
             || per_skill_len > 0;
 
@@ -569,7 +585,7 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
             tag_mask: ctag_mask,
             sex_add,
             rarity: crarity,
-            double_equip,
+            equip_mult,
             amber_level_bonus,
             disk_max_level,
             disk_slots,
@@ -593,6 +609,8 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
             partial_mat_red,
             has_mat_red,
             has_cond_aura,
+            has_per_rank,
+            partial_per_rank_tier,
         });
     }
 
@@ -742,11 +760,11 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
     let cond_k = cur.read_u32() as usize;
     let mut cond_bonus = Vec::with_capacity(cond_k * r_count);
     for _ in 0..(cond_k * r_count) {
-        cond_bonus.push(cur.read_f32());
+        cond_bonus.push(cur.read_f64());
     }
     let mut best_cond_bonus = Vec::with_capacity(r_count);
     for _ in 0..r_count {
-        best_cond_bonus.push(cur.read_f32());
+        best_cond_bonus.push(cur.read_f64());
     }
 
     // Precompute base_p (C * R) for Stage 0/1

@@ -1,10 +1,13 @@
 use crate::disk_cond::{
-    optimize_disk_for_single_chef, solve_condiments_1_per_chef, DiskResult, AMBER_ID_XIFENG,
-    SUIT_ENHANCE,
+    optimize_disk_for_single_chef, solve_condiments_1_per_chef, solve_condiments_1_per_chef_exact,
+    DiskResult, AMBER_ID_XIFENG, SUIT_ENHANCE,
 };
 use crate::price::{cal_price_and_base_fast, quality_ratio_fast, EffectiveChefTech};
 use crate::qty_bb::optimize_quantities;
-use crate::stage2::{apply_equip_ops, build_coupled_ses, fill_self_lim, FullTeamEval};
+use crate::stage2::{
+    apply_equip_ops, build_coupled_ses, compute_rec9_skill_counts_and_same, count_ranks_from_tech,
+    fill_self_lim, FullTeamEval,
+};
 use crate::types::{ChefData, SkillEffect, SolverState};
 
 #[inline(always)]
@@ -57,15 +60,12 @@ fn apply_self_per_rank_fixed_point(
     }
     for _ in 0..2 {
         let eff_t = EffectiveChefTech::from(chef, &se);
-        let mut cnt = 0i32;
-        for &r in recs3 {
-            if quality_ratio_fast(&eff_t, &state.recipes, r) >= 4 {
-                cnt += 1;
-            }
-        }
+        let rank_cnt = count_ranks_from_tech(&state.recipes, &eff_t, recs3);
         se = *base_without_spr;
-        if cnt > 0 {
-            for op in ops {
+        for op in ops {
+            let tier = (op.cond_val as usize).clamp(1, 5);
+            let cnt = rank_cnt[tier];
+            if cnt > 0 {
                 se.apply_op(op, chef.tag_mask, cnt);
             }
         }
@@ -74,11 +74,11 @@ fn apply_self_per_rank_fixed_point(
 }
 
 #[inline]
-fn count_per_rank3(state: &SolverState, chef: &ChefData, se: &SkillEffect, recs3: &[usize; 3]) -> i32 {
+fn count_per_rank3_tier(state: &SolverState, chef: &ChefData, se: &SkillEffect, recs3: &[usize; 3], min_tier: usize) -> i32 {
     let eff_t = EffectiveChefTech::from(chef, se);
     let mut cnt = 0i32;
     for &r in recs3 {
-        if quality_ratio_fast(&eff_t, &state.recipes, r) >= 4 {
+        if quality_ratio_fast(&eff_t, &state.recipes, r) >= min_tier {
             cnt += 1;
         }
     }
@@ -113,35 +113,23 @@ pub(crate) fn compute_exact_ses_for_team(
         || state.chefs[team[2]].has_cond_aura;
 
     if !has_any_cond {
-        let coupled = build_coupled_ses(state, team, [0, 0, 0], [0, 0, 0], 0);
+        let coupled = build_coupled_ses(state, team, [[0; 6]; 3], [0, 0, 0], [0; 6]);
         let f_ses = apply_ids(&coupled);
         return (coupled, f_ses);
     }
 
-    let mut coupled = build_coupled_ses(state, team, [3, 3, 3], [1, 1, 1], 4);
+    let (skill_cnt, same_skill) = compute_rec9_skill_counts_and_same(&state.recipes, rec9);
+    let mut coupled = build_coupled_ses(state, team, [[3; 6]; 3], same_skill, skill_cnt);
     let mut f_ses = apply_ids(&coupled);
     for _ in 0..2 {
-        let mut per_rank = [0i32; 3];
-        let mut same_skill = [0i32; 3];
-        let mut steam_cnt = 0i32;
+        let mut per_rank = [[0i32; 6]; 3];
         for k in 0..3 {
             let ch = &state.chefs[team[k]];
             let eff_t = EffectiveChefTech::from(ch, &f_ses[k]);
-            let mut common_mask = 0b111111u8;
-            for j in 0..3 {
-                let r = rec9[k * 3 + j];
-                let sm = state.recipes.skill_mask[r];
-                if (sm & 32) != 0 {
-                    steam_cnt += 1;
-                }
-                common_mask &= sm;
-                if quality_ratio_fast(&eff_t, &state.recipes, r) >= 4 {
-                    per_rank[k] += 1;
-                }
-            }
-            same_skill[k] = if common_mask != 0 { 1 } else { 0 };
+            let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+            per_rank[k] = count_ranks_from_tech(&state.recipes, &eff_t, &recs3);
         }
-        coupled = build_coupled_ses(state, team, per_rank, same_skill, steam_cnt);
+        coupled = build_coupled_ses(state, team, per_rank, same_skill, skill_cnt);
         f_ses = apply_ids(&coupled);
     }
     (coupled, f_ses)
@@ -160,10 +148,11 @@ pub(crate) fn eval_exact_fixed_team(
     use_max_disk: bool,
     p_scratch: &mut [i32],
 ) -> Option<FullTeamEval> {
-    let (_, f_ses) = compute_exact_ses_for_team(state, team, rec9, eq_ids);
+    let (_, mut f_ses) = compute_exact_ses_for_team(state, team, rec9, eq_ids);
     let r_cnt = state.recipes.r_count;
     let [c0, c1, c2] = team;
     let ch3 = [&state.chefs[c0], &state.chefs[c1], &state.chefs[c2]];
+    let has_any_per_rank = ch3[0].has_per_rank || ch3[1].has_per_rank || ch3[2].has_per_rank;
 
     let mut team_mat_red = [0i8; 47];
     let mut any_mat_red = false;
@@ -315,6 +304,79 @@ pub(crate) fn eval_exact_fixed_team(
             d_res_out[k] = Some(dr);
         }
         s_after_disk = tot;
+
+        // PerRank post-disk fixed-point closure (includes 全技法 suit & red skill% ambers!)
+        if has_any_per_rank {
+            let (skill_cnt, same_skill) = compute_rec9_skill_counts_and_same(&state.recipes, rec9);
+            let mut cur_pr = [[0i32; 6]; 3];
+            for k in 0..3 {
+                let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+                cur_pr[k] = count_ranks_from_tech(&state.recipes, &eff_t3[k], &recs3);
+            }
+            for _fp in 0..2 {
+                let mut post_pr = [[0i32; 6]; 3];
+                for k in 0..3 {
+                    let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+                    post_pr[k] = count_ranks_from_tech(&state.recipes, &d_res_out[k].as_ref().unwrap().final_eff_tech, &recs3);
+                }
+                if post_pr == cur_pr {
+                    break;
+                }
+                cur_pr = post_pr;
+                let rebuilt_c = build_coupled_ses(state, team, cur_pr, same_skill, skill_cnt);
+                let mut new_f = rebuilt_c;
+                if state.cfg.enable_equip {
+                    for k in 0..3 {
+                        let eid = eq_ids[k];
+                        if eid >= 0 {
+                            if let Some(eidx) = state.equips.iter().position(|e| e.id == eid) {
+                                new_f[k] = apply_equip_ops(state, &rebuilt_c[k], ch3[k], eidx);
+                            }
+                        }
+                    }
+                }
+                f_ses = new_f;
+                let mut tot2 = 0i32;
+                for k in 0..3 {
+                    let max_lv = ch3[k].disk_max_level;
+                    let extra_lv = ch3[k].amber_level_bonus;
+                    let orig_slots = ch3[k].disk_slots;
+                    let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+                    let q3 = [qty9[k * 3], qty9[k * 3 + 1], qty9[k * 3 + 2]];
+                    let x_cnt = ux[k];
+                    let mut adj_slots = [0u8; 4];
+                    let mut adj_len = 0usize;
+                    let mut rem = x_cnt;
+                    for &col in &orig_slots {
+                        if col == 2 && rem > 0 { rem -= 1; continue; }
+                        adj_slots[adj_len] = col;
+                        adj_len += 1;
+                    }
+                    if rem == 0 { adj_slots[adj_len] = 0; adj_len += 1; }
+                    let mut dr = optimize_disk_for_single_chef(
+                        ch3[k], &f_ses[k], &adj_slots[..adj_len], max_lv, &state.recipes,
+                        &recs3, &q3, &state.price_ambers, &state.skill_ambers,
+                        usuit[k], extra_lv, use_max_disk,
+                    )?;
+                    if x_cnt > 0 {
+                        for x in 0..x_cnt {
+                            let idx = dr.slot_len as usize;
+                            if idx < 4 {
+                                dr.amber_ids[idx] = AMBER_ID_XIFENG;
+                                dr.slot_colors[idx] = if x < ch3[k].disk_green_cnt { 2 } else { 0 };
+                                dr.slot_len += 1;
+                            }
+                        }
+                    }
+                    tot2 += dr.total_score;
+                    bs9[k * 3] = dr.base_scores3[0];
+                    bs9[k * 3 + 1] = dr.base_scores3[1];
+                    bs9[k * 3 + 2] = dr.base_scores3[2];
+                    d_res_out[k] = Some(dr);
+                }
+                s_after_disk = tot2;
+            }
+        }
     } else {
         for i in 0..9 {
             let k = i / 3;
@@ -343,11 +405,15 @@ pub(crate) fn eval_exact_fixed_team(
     }
 
     let (c_gain_tot, chef_cond_ids, cond_gains9) = if state.cfg.enable_condiment && state.cond_k > 0 {
-        solve_condiments_1_per_chef(
+        solve_condiments_1_per_chef_exact(
             state.cond_k,
-            r_cnt,
+            &state.recipes,
             &state.cond_bonus,
+            ch3,
+            &f_ses,
+            &d_res_out,
             rec9,
+            &qty9,
             &bs9,
             state.cfg.unique_condiment,
         )
@@ -410,25 +476,17 @@ pub(crate) fn optimize_equips_exact_joint(
     let use_max_disk = true;
 
     // 1. Fixed conditional-aura inputs that depend ONLY on rec9 (never on equips!)
-    let mut same_skill_flag = [0i32; 3];
-    let mut steam_cnt = 0i32;
-    for k in 0..3 {
-        let mut common_mask = 0b111111u8;
-        for j in 0..3 {
-            let r = rec9[k * 3 + j];
-            let sm = recipes.skill_mask[r];
-            if (sm & 32) != 0 {
-                steam_cnt += 1;
-            }
-            common_mask &= sm;
-        }
-        same_skill_flag[k] = if common_mask != 0 { 1 } else { 0 };
-    }
+    let (skill_cnt, same_skill_cnt) = compute_rec9_skill_counts_and_same(recipes, rec9);
 
     let has_ppr = [
         state.cfg.enable_full_auras && ch3[0].partial_per_rank_len > 0,
         state.cfg.enable_full_auras && ch3[1].partial_per_rank_len > 0,
         state.cfg.enable_full_auras && ch3[2].partial_per_rank_len > 0,
+    ];
+    let ppr_tier = [
+        ch3[0].partial_per_rank_tier as usize,
+        ch3[1].partial_per_rank_tier as usize,
+        ch3[2].partial_per_rank_tier as usize,
     ];
     let has_spr = [
         ch3[0].self_per_rank_len > 0,
@@ -498,8 +556,8 @@ pub(crate) fn optimize_equips_exact_joint(
     if !has_ppr[0] && !has_ppr[1] && !has_ppr[2] {
         pr_states.push([0, 0, 0]);
     } else {
-        let base_lo = build_coupled_ses(state, team, [0, 0, 0], same_skill_flag, steam_cnt);
-        let base_hi = build_coupled_ses(state, team, [3, 3, 3], same_skill_flag, steam_cnt);
+        let base_lo = build_coupled_ses(state, team, [[0; 6]; 3], same_skill_cnt, skill_cnt);
+        let base_hi = build_coupled_ses(state, team, [[3; 6]; 3], same_skill_cnt, skill_cnt);
         let mut ach_mask = [0u8; 3];
         for k in 0..3 {
             if !has_ppr[k] {
@@ -507,24 +565,25 @@ pub(crate) fn optimize_equips_exact_joint(
                 continue;
             }
             let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+            let tier = ppr_tier[k];
             let mut m = 0u8;
             // Naked (no equip)
-            m |= 1u8 << count_per_rank3(state, ch3[k], &base_lo[k], &recs3);
-            m |= 1u8 << count_per_rank3(state, ch3[k], &base_hi[k], &recs3);
+            m |= 1u8 << count_per_rank3_tier(state, ch3[k], &base_lo[k], &recs3, tier);
+            m |= 1u8 << count_per_rank3_tier(state, ch3[k], &base_hi[k], &recs3, tier);
             // All equips touching chef k's dish tech axes
             for (eidx, eq) in state.equips.iter().enumerate() {
                 if (eq.tech_op_mask & dish_skill_mask[k]) == 0 {
                     continue;
                 }
                 let se_lo = apply_equip_ops(state, &base_lo[k], ch3[k], eidx);
-                m |= 1u8 << count_per_rank3(state, ch3[k], &se_lo, &recs3);
+                m |= 1u8 << count_per_rank3_tier(state, ch3[k], &se_lo, &recs3, tier);
                 let se_hi = apply_equip_ops(state, &base_hi[k], ch3[k], eidx);
-                m |= 1u8 << count_per_rank3(state, ch3[k], &se_hi, &recs3);
+                m |= 1u8 << count_per_rank3_tier(state, ch3[k], &se_hi, &recs3, tier);
             }
             if m == 0 {
                 ach_mask[k] = 1u8;
             } else {
-                // Fill contiguous range [min_r..=max_r] so no intermediate fixed point can be skipped
+                // Fill contiguous range [min_r..=max_r] (plus +1 cap 3 for post-disk 全技法/skill amber promotion!)
                 let mut min_r = 3u8;
                 let mut max_r = 0u8;
                 for r in 0..=3u8 {
@@ -533,8 +592,9 @@ pub(crate) fn optimize_equips_exact_joint(
                         if r > max_r { max_r = r; }
                     }
                 }
+                let hi_r = if enable_disk { (max_r + 1).min(3) } else { max_r };
                 let mut full_m = 0u8;
-                for r in min_r..=max_r {
+                for r in min_r..=hi_r {
                     full_m |= 1u8 << r;
                 }
                 ach_mask[k] = full_m;
@@ -579,7 +639,11 @@ pub(crate) fn optimize_equips_exact_joint(
     let mut top_triples_len = 0usize;
 
     for target_ppr in pr_states {
-        let coupled_base = build_coupled_ses(state, team, target_ppr, same_skill_flag, steam_cnt);
+        let mut target_pr6 = [[0i32; 6]; 3];
+        for k in 0..3 {
+            target_pr6[k][ppr_tier[k]] = target_ppr[k];
+        }
+        let coupled_base = build_coupled_ses(state, team, target_pr6, same_skill_cnt, skill_cnt);
         let mut chef_top = [[ExactEqCand::empty(); 5]; 3];
         let mut chef_len = [0usize; 3];
         let mut state_feasible = true;
@@ -628,10 +692,51 @@ pub(crate) fn optimize_equips_exact_joint(
             let cond_list = &rel_conds[k];
             let adj_slice = &adj_slots3[k][..adj_len3[k]];
 
+            // Compute upper bound on extra tech_pct attainable from disk (全技法 +15% + red/wild skill% ambers)
+            // so unreachable equips are pruned in 10ns BEFORE calling optimize_disk_for_single_chef!
+            let max_disk_tech_pct: f64 = if enable_disk && has_ppr[k] {
+                let mut rw_cnt = 0usize;
+                for &col in adj_slice {
+                    if col == 1 || col == 0 { rw_cnt += 1; }
+                }
+                let max_sa_single = state.skill_ambers.iter().fold(0.0f64, |acc, sa| {
+                    let mut m = 0.0f64;
+                    for a in 0..6 {
+                        if (sa.tech_mask & (1 << a)) != 0 {
+                            let v = (sa.tech_val[a] + sa.amp * ((max_lv + extra_lv + 2 - 1) as f64)) / 100.0;
+                            if v > m { m = v; }
+                        }
+                    }
+                    acc.max(m)
+                });
+                let suit_pct = if suit_policy == Some(SUIT_ENHANCE) { 0.0 } else { 0.15 };
+                suit_pct + (rw_cnt.min(3) as f64) * max_sa_single
+            } else {
+                0.0
+            };
+
             let mut eval_and_insert = |eq_id: i32, copies: i16, raw_se: SkillEffect| {
                 let se = if has_ppr[k] {
-                    if count_per_rank3(state, ch3[k], &raw_se, &recs3) != target_ppr[k] {
+                    let pre_cnt = count_per_rank3_tier(state, ch3[k], &raw_se, &recs3, ppr_tier[k]);
+                    if !enable_disk && pre_cnt != target_ppr[k] {
                         return;
+                    }
+                    if enable_disk {
+                        if pre_cnt > target_ppr[k] {
+                            return;
+                        }
+                        if pre_cnt < target_ppr[k] {
+                            if max_disk_tech_pct <= 0.0 {
+                                return;
+                            }
+                            let mut ub_se = raw_se;
+                            for a in 0..6 {
+                                ub_se.tech_pct[a] += max_disk_tech_pct;
+                            }
+                            if count_per_rank3_tier(state, ch3[k], &ub_se, &recs3, ppr_tier[k]) < target_ppr[k] {
+                                return;
+                            }
+                        }
                     }
                     raw_se
                 } else if has_spr[k] {
@@ -655,7 +760,15 @@ pub(crate) fn optimize_equips_exact_joint(
                         extra_lv,
                         use_max_disk,
                     ) {
-                        Some(dr) => (dr.total_score, dr.suit_id, dr.base_scores3),
+                        Some(dr) => {
+                            if has_ppr[k] {
+                                let post_cnt = count_ranks_from_tech(recipes, &dr.final_eff_tech, &recs3)[ppr_tier[k]];
+                                if post_cnt != target_ppr[k] {
+                                    return;
+                                }
+                            }
+                            (dr.total_score, dr.suit_id, dr.base_scores3)
+                        }
                         None => return,
                     }
                 } else {

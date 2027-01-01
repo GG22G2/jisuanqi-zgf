@@ -40,6 +40,16 @@ const TECH_TO_IDX = {
   Steam: 5,
 };
 
+// PerSkill game conditionValue (1..6) -> internal tech axis (0=Bake,1=Boil,2=Stirfry,3=Knife,4=Fry,5=Steam)
+const PER_SKILL_COND_TO_AXIS = {
+  1: 2, // stirfry
+  2: 4, // fry
+  3: 0, // bake
+  4: 5, // steam
+  5: 1, // boil
+  6: 3, // knife
+};
+
 const SUIT_NAMES = ['品级至上', '全技法', '强化玉'];
 const SLOT_COLOR_NAME = { 0: '万能', 1: '红', 2: '绿', 3: '蓝' };
 const AMBER_ID_XIFENG = 65534;
@@ -74,6 +84,7 @@ class BinWriter {
   writeOp(op) {
     this.u8v(op.kind);
     this.u8v(op.isPct);
+    this.u8v(op.condVal || 0);
     this.i16v(op.param);
     this.u64v(op.tagLo, op.tagHi);
     this.f64v(op.rawVal);
@@ -182,7 +193,7 @@ function serializeSkillEffectToOps(se) {
  * Compile a raw JS effect object (for Partial/Next/PerRank/SameSkill/PerSkill/Equip)
  * into 0 or more EffectOps matching ObjectDesc.js partialEffect() / effect() 100%.
  */
-function compileJsEffectToOps(ef, tagMap, isConditionalAura = false) {
+function compileJsEffectToOps(ef, tagMap, isConditionalAura = false, condVal = 0) {
   const ops = [];
   if (!ef || ef.type === 'Gold_Gain' || ef.type === 'MutiEquipmentSkill' || ef.type === 'AmberDiskLevel' || ef.type === 'MaterialReduce') {
     return ops;
@@ -191,7 +202,7 @@ function compileJsEffectToOps(ef, tagMap, isConditionalAura = false) {
   const ct = isConditionalAura ? null : ef.conditionType;
   const [tagLo, tagHi] = (ct === 'ChefTag') ? encodeTagMask(tagMap, ef.conditionValueList) : [0, 0];
   const push = (kind, pctFlag, param, rawVal = ef.value) => {
-    ops.push({ kind, isPct: pctFlag, param, tagLo, tagHi, rawVal });
+    ops.push({ kind, isPct: pctFlag, condVal, param, tagLo, tagHi, rawVal });
   };
 
   switch (ef.type) {
@@ -370,7 +381,8 @@ function encodeContextFromEngine(engine, searchTier = 1) {
     }
     w.f64v(sexAdd);
     w.u8v(ch.rarity || 1);
-    w.u8v(ch.doubleEquip ? 1 : 0);
+    w.u8v(0);
+    w.f64v(ch.equipMult || (ch.doubleEquip ? 2.0 : 1.0));
     w.i16v(ch.amberLevelBonus || 0);
     const dObj = diskMap.get(ch.disk);
     const maxLv = dObj ? dObj.maxLevel : (ch.rarity >= 5 ? 5 : ch.rarity === 4 ? 4 : 3);
@@ -400,17 +412,21 @@ function encodeContextFromEngine(engine, searchTier = 1) {
     const selfPerRankOps = [];
     const partialPerRankOps = [];
     for (const ef of sp.perRanks) {
-      const compiled = compileJsEffectToOps(ef, tagMap, true);
+      const rankMin = (ef.conditionValue >= 1 && ef.conditionValue <= 5) ? ef.conditionValue : 4;
+      const compiled = compileJsEffectToOps(ef, tagMap, true, rankMin);
       if (ef.condition === 'Self') selfPerRankOps.push(...compiled);
       else if (ef.condition === 'Partial') partialPerRankOps.push(...compiled);
     }
     const sameSkillOps = [];
     for (const ef of sp.sameSkills) {
-      if (ef.condition === 'Partial') sameSkillOps.push(...compileJsEffectToOps(ef, tagMap, true));
+      if (ef.condition === 'Partial') sameSkillOps.push(...compileJsEffectToOps(ef, tagMap, true, 0));
     }
     const perSkillOps = [];
     for (const ef of sp.perSkills) {
-      if (ef.condition === 'Partial') perSkillOps.push(...compileJsEffectToOps(ef, tagMap, true));
+      if (ef.condition === 'Partial') {
+        const axis = PER_SKILL_COND_TO_AXIS[ef.conditionValue] ?? 5;
+        perSkillOps.push(...compileJsEffectToOps(ef, tagMap, true, axis));
+      }
     }
 
     writeOpList(partialsOps);
@@ -516,14 +532,14 @@ function encodeContextFromEngine(engine, searchTier = 1) {
     for (let a = 0; a < 6; a++) w.f64v(techVal[a]);
   }
 
-  // Condiments
+  // Condiments (f64 to prevent f32 rounding drift at exact ceil boundaries!)
   if (condimentData && condimentData.K > 0) {
     w.u32v(condimentData.K);
-    for (let i = 0; i < condimentData.K * R; i++) w.f32v(condimentData.bonus[i]);
-    for (let r = 0; r < R; r++) w.f32v(condimentData.bestBonusForRecipe[r]);
+    for (let i = 0; i < condimentData.K * R; i++) w.f64v(condimentData.bonus[i]);
+    for (let r = 0; r < R; r++) w.f64v(condimentData.bestBonusForRecipe[r]);
   } else {
     w.u32v(0);
-    for (let r = 0; r < R; r++) w.f32v(0);
+    for (let r = 0; r < R; r++) w.f64v(0);
   }
 
   return { bytes: w.finish(), amberNames };

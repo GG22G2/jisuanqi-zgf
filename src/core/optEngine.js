@@ -81,7 +81,7 @@ function applyPartialEffectFixed(se, ef, targetChef) {
  * Enhanced single price calculator (100% identical to Calculator.calSinglePrice,
  * plus exact support for basePriceAbs & baseExcessRank like 美乐蒂/露西).
  */
-function calSinglePriceEnhanced(calculator, chef, recipe) {
+function calSinglePriceEnhanced(calculator, chef, recipe, extraBuff = 0) {
   const se = chef.skillEffect;
   const qualityAddQ = calculator.qualityAddNoEquip(chef, se, recipe);
   if (qualityAddQ < 0) return 0;
@@ -105,19 +105,25 @@ function calSinglePriceEnhanced(calculator, chef, recipe) {
   if (se.excessCookbookNum.length > 0) {
     const arr = se.excessCookbookNum;
     for (let j = 0; j < arr.length; j++) {
-      if (arr[j][0] >= recipe.count) qualityAddS += arr[j][1];
+      if (recipe.count >= arr[j][0]) qualityAddS += arr[j][1];
     }
   }
   if (se.fewerCookbookNum.length > 0) {
     const arr = se.fewerCookbookNum;
     for (let j = 0; j < arr.length; j++) {
-      if (arr[j][0] <= recipe.count) qualityAddS += arr[j][1];
+      if (recipe.count <= arr[j][0]) qualityAddS += arr[j][1];
     }
   }
 
   qualityAddS += calculator.skillAdd(se, recipe);
 
   let price = recipe.price;
+  if (se.basePriceAbs) {
+    price += se.basePriceAbs;
+  }
+  if (se.baseRarityAbs && se.baseRarityAbs[recipe.rarity]) {
+    price += se.baseRarityAbs[recipe.rarity];
+  }
   let basePriceAdd = calculator.basePriceAdd(se, recipe) + se.baseRarity[recipe.rarity];
   if (se.baseExcessRank && se.baseExcessRank.length > 0) {
     for (let j = 0; j < se.baseExcessRank.length; j++) {
@@ -134,13 +140,7 @@ function calSinglePriceEnhanced(calculator, chef, recipe) {
     }
   }
   if (basePriceAdd !== 0) {
-    price = (price * (1 + basePriceAdd)) | 0;
-  }
-  if (se.basePriceAbs) {
-    price += se.basePriceAbs;
-  }
-  if (se.baseRarityAbs && se.baseRarityAbs[recipe.rarity]) {
-    price += se.baseRarityAbs[recipe.rarity];
+    price = Math.floor(price * (1 + basePriceAdd) + 1e-9);
   }
 
   const mult = calculator.base
@@ -149,13 +149,16 @@ function calSinglePriceEnhanced(calculator, chef, recipe) {
     + qualityAddQ
     + qualityAddS
     + calculator.useAll[recipe.rarity]
-    + se.rarity[recipe.rarity];
-  return Math.ceil(price * mult) | 0;
+    + se.rarity[recipe.rarity]
+    + extraBuff;
+  return Math.ceil(price * mult - 1e-9) | 0;
 }
 
 function getEffectiveBasePrice(calculator, chef, recipe, qualityAddQ) {
   const se = chef.skillEffect;
   let price = recipe.price;
+  if (se.basePriceAbs) price += se.basePriceAbs;
+  if (se.baseRarityAbs && se.baseRarityAbs[recipe.rarity]) price += se.baseRarityAbs[recipe.rarity];
   let basePriceAdd = calculator.basePriceAdd(se, recipe) + se.baseRarity[recipe.rarity];
   if (se.baseExcessRank && se.baseExcessRank.length > 0) {
     for (let j = 0; j < se.baseExcessRank.length; j++) {
@@ -171,22 +174,29 @@ function getEffectiveBasePrice(calculator, chef, recipe, qualityAddQ) {
       }
     }
   }
-  if (basePriceAdd !== 0) price = (price * (1 + basePriceAdd)) | 0;
-  if (se.basePriceAbs) price += se.basePriceAbs;
-  if (se.baseRarityAbs && se.baseRarityAbs[recipe.rarity]) price += se.baseRarityAbs[recipe.rarity];
+  if (basePriceAdd !== 0) price = Math.floor(price * (1 + basePriceAdd) + 1e-9);
   return price;
+}
+
+function applyEquipEffectScaled(se, ef, sk, chef, mult) {
+  if (!ef) return;
+  if (Math.abs(mult - 1) < 1e-9) {
+    se.effect(ef, sk, chef);
+  } else {
+    se.effect({ ...ef, value: ef.value * mult }, sk, chef);
+  }
 }
 
 function buildChefSkillEffect(officialGameData, chef, includeSelfEquip = true) {
   const se = new SkillEffect();
-  let doubleEquip = false;
+  let mutiEquipPct = 0;
   let amberLevelBonus = 0;
 
   const scanEffects = (sk) => {
     if (!sk || !sk.effect) return;
     for (let i = 0; i < sk.effect.length; i++) {
       const ef = sk.effect[i];
-      if (ef.type === 'MutiEquipmentSkill') doubleEquip = true;
+      if (ef.type === 'MutiEquipmentSkill') mutiEquipPct += (ef.value || 100);
       else if (ef.type === 'AmberDiskLevel') amberLevelBonus += ef.value;
       se.effect(ef, sk, chef);
     }
@@ -196,22 +206,26 @@ function buildChefSkillEffect(officialGameData, chef, includeSelfEquip = true) {
   if (chef.ult) {
     const ultSkills = chef.ultimateSkillList || (chef.ultimateSkill ? [chef.ultimateSkill] : []);
     for (let k = 0; k < ultSkills.length; k++) {
-      if (ultSkills[k] === 528) doubleEquip = true;
-      scanEffects(officialGameData.getSkill(ultSkills[k]));
+      const sk = officialGameData.getSkill(ultSkills[k]);
+      if (ultSkills[k] === 528 && (!sk || !sk.effect || !sk.effect.some(e => e.type === 'MutiEquipmentSkill'))) {
+        mutiEquipPct += 100;
+      }
+      scanEffects(sk);
     }
   }
+  const equipMult = 1 + mutiEquipPct / 100;
   if (includeSelfEquip && chef.selfEquipSkillIds) {
     for (let i = 0; i < chef.selfEquipSkillIds.length; i++) {
       const sk = officialGameData.getSkill(chef.selfEquipSkillIds[i]);
       if (sk && sk.effect) {
         for (let j = 0; j < sk.effect.length; j++) {
-          se.effect(sk.effect[j], sk, chef);
-          if (doubleEquip) se.effect(sk.effect[j], sk, chef);
+          applyEquipEffectScaled(se, sk.effect[j], sk, chef, equipMult);
         }
       }
     }
   }
-  chef.doubleEquip = doubleEquip;
+  chef.equipMult = equipMult;
+  chef.doubleEquip = equipMult > 1.0001;
   chef.amberLevelBonus = amberLevelBonus;
   return se;
 }
@@ -357,9 +371,9 @@ function buildCondimentData(officialGameData, activeRecipes) {
   const cond3 = (officialGameData.condiments || []).filter(c => c.rarity === 3);
   const R = activeRecipes.length;
   const K = cond3.length;
-  const bonus = new Float32Array(K * R);
+  const bonus = new Float64Array(K * R);
   const bestCondForRecipe = new Int16Array(R).fill(-1);
-  const bestBonusForRecipe = new Float32Array(R);
+  const bestBonusForRecipe = new Float64Array(R);
 
   for (let k = 0; k < K; k++) {
     const se = new SkillEffect();
@@ -519,7 +533,7 @@ function buildAmberCatalog(officialGameData) {
   return { byColorPrice, redSkillPercent, limitAmber };
 }
 
-function evalPriceAmberGainPerDish(entry, effLv, recipes3, baseScores3, out3) {
+function evalPriceAmberGainPerDish(entry, effLv, recipes3, baseScores3, out3, outPct3 = null) {
   let gain = 0;
   for (let e = 0; e < entry.effs.length; e++) {
     const ef = entry.effs[e];
@@ -550,6 +564,7 @@ function evalPriceAmberGainPerDish(entry, effLv, recipes3, baseScores3, out3) {
         const g = baseScores3[d] * pct;
         gain += g;
         if (out3) out3[d] += g;
+        if (outPct3) outPct3[d] += pct;
       }
     }
   }
@@ -646,25 +661,25 @@ function optimizeDiskForSingleChef(calculator, chefWithEquip, diskInfo, maxLevel
       if (bestByColor[2].gain > bestWild.gain) bestWild = bestByColor[2];
       if (bestByColor[3].gain > bestWild.gain) bestWild = bestByColor[3];
 
-      const dishAmberGain3 = [0, 0, 0];
+      const amberPct3 = [0, 0, 0];
       for (let s = 0; s < slots.length; s++) {
         if (usedMask[s]) continue;
         const col = slots[s];
         const pick = col === 0 ? bestWild : bestByColor[col];
-        amberPriceGain += pick.gain;
         chosenNames[s] = pick.name || '无';
-        if (pick.entry) evalPriceAmberGainPerDish(pick.entry, effLv, recObjs3, baseScores3, dishAmberGain3);
+        if (pick.entry) evalPriceAmberGainPerDish(pick.entry, effLv, recObjs3, baseScores3, null, amberPct3);
       }
-      const dishTotals3 = [
-        Math.round(dishBaseTotals3[0] + dishAmberGain3[0]),
-        Math.round(dishBaseTotals3[1] + dishAmberGain3[1]),
-        Math.round(dishBaseTotals3[2] + dishAmberGain3[2]),
-      ];
+      const dishTotals3 = [0, 0, 0];
+      for (let d = 0; d < 3; d++) {
+        const spAmb = calSinglePriceEnhanced(calculator, cTest, calR3[d], amberPct3[d]);
+        dishTotals3[d] = spAmb * qty3[d];
+      }
+      const totalScore = dishTotals3[0] + dishTotals3[1] + dishTotals3[2];
 
       return {
-        totalScore: Math.round(baseTotal + amberPriceGain),
+        totalScore,
         baseTotal,
-        amberPriceGain: Math.round(amberPriceGain),
+        amberPriceGain: totalScore - baseTotal,
         suitName: suit.name,
         maxLevel,
         effLv,
@@ -672,6 +687,8 @@ function optimizeDiskForSingleChef(calculator, chefWithEquip, diskInfo, maxLevel
         ambers: chosenNames,
         baseScores3,
         dishTotals3,
+        amberPct3,
+        finalChef: cTest,
         anySubMaxRank,
       };
     }
@@ -1350,7 +1367,11 @@ export class OptimizedGodInference {
       const team = [c0, c1, c2];
 
       // Helper to build coupled SkillEffects given conditional trigger counts
-      const buildCoupledChefs = (perRankStacks3, sameSkillFlag3, steamDishCount) => {
+      // perRankStacks3: [[cnt_tier0..5], [cnt_tier0..5], [cnt_tier0..5]]
+      // sameSkillCnt3: [cnt0, cnt1, cnt2] (number of shared techniques across the chef's 3 dishes)
+      // skillDishCnt6: [bake, boil, stirfry, knife, fry, steam] counts across all 9 dishes
+      const PER_SKILL_COND_TO_AXIS = { 1: 2, 2: 4, 3: 0, 4: 5, 5: 1, 6: 3 };
+      const buildCoupledChefs = (perRankStacks3, sameSkillCnt3, skillDishCnt6) => {
         return team.map((ci, slot) => {
           const baseChef = ownChefs[ci];
           const se = cloneSkillEffect(enableEquip ? nakedSkillEffects[ci] : baseChef.skillEffect);
@@ -1358,7 +1379,10 @@ export class OptimizedGodInference {
           const selfSp = specialCache[ci];
           for (let j = 0; j < selfSp.perRanks.length; j++) {
             const ef = selfSp.perRanks[j];
-            if (ef.condition === 'Self') applyScaledEffect(se, ef, perRankStacks3[slot], baseChef);
+            if (ef.condition === 'Self') {
+              const tier = (ef.conditionValue >= 1 && ef.conditionValue <= 5) ? ef.conditionValue : 4;
+              applyScaledEffect(se, ef, perRankStacks3[slot][tier], baseChef);
+            }
           }
           if (enableFullAuras) {
             for (let other = 0; other < 3; other++) {
@@ -1373,20 +1397,25 @@ export class OptimizedGodInference {
               // Conditional Partial PerRank (e.g. 黑小虎/寻岚/黛马/艾琳/特图图 -> applies to ALL 3 chefs on field!)
               for (let j = 0; j < otherSp.perRanks.length; j++) {
                 const ef = otherSp.perRanks[j];
-                if (ef.condition === 'Partial') applyScaledEffect(se, ef, perRankStacks3[other], baseChef);
-              }
-              // Conditional Partial SameSkill (南飞/年糕/泉映月 -> applies to ALL 3 chefs if triggered!)
-              if (sameSkillFlag3[other]) {
-                for (let j = 0; j < otherSp.sameSkills.length; j++) {
-                  const ef = otherSp.sameSkills[j];
-                  if (ef.condition === 'Partial') applyScaledEffect(se, ef, 1, baseChef);
+                if (ef.condition === 'Partial') {
+                  const tier = (ef.conditionValue >= 1 && ef.conditionValue <= 5) ? ef.conditionValue : 4;
+                  applyScaledEffect(se, ef, perRankStacks3[other][tier], baseChef);
                 }
               }
-              // Conditional Partial PerSkill (小乔 -> steamDishCount)
-              if (steamDishCount > 0) {
-                for (let j = 0; j < otherSp.perSkills.length; j++) {
-                  const ef = otherSp.perSkills[j];
-                  if (ef.condition === 'Partial') applyScaledEffect(se, ef, steamDishCount, baseChef);
+              // Conditional Partial SameSkill (南飞/年糕/泉映月 -> stacks per shared technique!)
+              if (sameSkillCnt3[other] > 0) {
+                for (let j = 0; j < otherSp.sameSkills.length; j++) {
+                  const ef = otherSp.sameSkills[j];
+                  if (ef.condition === 'Partial') applyScaledEffect(se, ef, sameSkillCnt3[other], baseChef);
+                }
+              }
+              // Conditional Partial PerSkill (dynamic by conditionValue across all 9 dishes)
+              for (let j = 0; j < otherSp.perSkills.length; j++) {
+                const ef = otherSp.perSkills[j];
+                if (ef.condition === 'Partial') {
+                  const axis = PER_SKILL_COND_TO_AXIS[ef.conditionValue] ?? 5;
+                  const cnt = skillDishCnt6[axis] || 0;
+                  if (cnt > 0) applyScaledEffect(se, ef, cnt, baseChef);
                 }
               }
             }
@@ -1395,12 +1424,17 @@ export class OptimizedGodInference {
         });
       };
 
-      // Optimistic initial triggers for recipe construction (3神级 per PerRank chef; verified strictly below!)
+      // Optimistic initial triggers for recipe construction (3神/传 per PerRank chef; verified strictly below!)
       const hasAnyCondAura = team.some(ci => {
         const sc = specialCache[ci];
         return sc.perRanks.length > 0 || sc.sameSkills.length > 0 || sc.perSkills.length > 0;
       });
-      let coupledChefs = buildCoupledChefs([3, 3, 3], [1, 1, 1], 4);
+      const hasAnyPerRank = team.some(ci => specialCache[ci].perRanks.length > 0);
+      let coupledChefs = buildCoupledChefs(
+        [[3, 3, 3, 3, 3, 3], [3, 3, 3, 3, 3, 3], [3, 3, 3, 3, 3, 3]],
+        [1, 1, 1],
+        [4, 4, 4, 4, 4, 4],
+      );
 
       // MaterialReduce per slot (supports Self & Partial team reduce like 解鲁/冬花!)
       const teamMatRed = new Int8Array(47);
@@ -1592,9 +1626,9 @@ export class OptimizedGodInference {
           for (let eIdx = 0; eIdx < eqList.length; eIdx++) {
             const ep = eqList[eIdx];
             const se = cloneSkillEffect(baseC.skillEffect);
+            const eqMult = baseC.equipMult || (baseC.doubleEquip ? 2 : 1);
             for (let j = 0; j < ep.effects.length; j++) {
-              se.effect(ep.effects[j], null, baseC);
-              if (baseC.doubleEquip) se.effect(ep.effects[j], null, baseC);
+              applyEquipEffectScaled(se, ep.effects[j], null, baseC, eqMult);
             }
             const tc = { ...baseC, skillEffect: se };
             const p0 = calFullProxySinglePrice(tc, r0, ri0, dLv); if (p0 <= 0) continue;
@@ -1817,27 +1851,36 @@ export class OptimizedGodInference {
         eqRes = Object.assign(pickEquips(coupledChefs, rec9, qty9, true), { _altRec9: eqRes._altRec9 });
       }
 
-      // STRICT VERIFICATION of conditional auras (PerRank 0..3 own 神/传, SameSkill, PerSkill)
-      const verifyAndRebuildAuras = (curRec9, curQty9, curEqRes) => {
-        if (!hasAnyCondAura) return { cChefs: coupledChefs, eRes: curEqRes };
-        const tmpEqChefs = team.map((ci, k) => ({ ...coupledChefs[k], skillEffect: curEqRes.equips[k].se }));
-        const actualPerRank = [0, 0, 0];
+      // STRICT VERIFICATION of conditional auras (PerRank by conditionValue, SameSkill popcount, PerSkill 6-axis)
+      const countCondTriggers = (curRec9, curQty9, chefsToCheck) => {
+        const actualPerRank = [[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]];
         const actualSameSkill = [0, 0, 0];
-        let actualSteamCnt = 0;
+        const actualSkillCnt = [0, 0, 0, 0, 0, 0];
         for (let k = 0; k < 3; k++) {
           let commonMask = 0b111111;
           for (let j = 0; j < 3; j++) {
             const rec = activeRecipes[curRec9[k * 3 + j]];
-            if (rec.steam > 0) actualSteamCnt++;
             const m = (rec.bake > 0 ? 1 : 0) | (rec.boil > 0 ? 2 : 0) | (rec.stirfry > 0 ? 4 : 0)
               | (rec.knife > 0 ? 8 : 0) | (rec.fry > 0 ? 16 : 0) | (rec.steam > 0 ? 32 : 0);
+            for (let a = 0; a < 6; a++) {
+              if (m & (1 << a)) actualSkillCnt[a]++;
+            }
             commonMask &= m;
-            const qAdd = calculator.qualityAddNoEquip(tmpEqChefs[k], tmpEqChefs[k].skillEffect, new CalRecipe(rec, curQty9[k * 3 + j]));
-            if (qAdd >= 0.5) actualPerRank[k]++; // 神级(0.5)或传级(1.0)
+            const ratio = calculator.qualityRatioNoEquip(chefsToCheck[k], chefsToCheck[k].skillEffect, new CalRecipe(rec, curQty9[k * 3 + j]));
+            for (let t = 1; t <= ratio; t++) actualPerRank[k][t]++;
           }
-          actualSameSkill[k] = commonMask !== 0 ? 1 : 0;
+          let bits = 0;
+          for (let a = 0; a < 6; a++) if (commonMask & (1 << a)) bits++;
+          actualSameSkill[k] = bits;
         }
-        const cChefs = buildCoupledChefs(actualPerRank, actualSameSkill, actualSteamCnt);
+        return { actualPerRank, actualSameSkill, actualSkillCnt };
+      };
+
+      const verifyAndRebuildAuras = (curRec9, curQty9, curEqRes) => {
+        if (!hasAnyCondAura) return { cChefs: coupledChefs, eRes: curEqRes };
+        const tmpEqChefs = team.map((ci, k) => ({ ...coupledChefs[k], skillEffect: curEqRes.equips[k].se }));
+        const { actualPerRank, actualSameSkill, actualSkillCnt } = countCondTriggers(curRec9, curQty9, tmpEqChefs);
+        const cChefs = buildCoupledChefs(actualPerRank, actualSameSkill, actualSkillCnt);
         const eRes = pickEquips(cChefs, curRec9, curQty9, !fastMode);
         return { cChefs, eRes };
       };
@@ -1955,40 +1998,120 @@ export class OptimizedGodInference {
           }
         }
 
-        // 6. 3-Star Condiments: STRICTLY 1 condiment per chef (applies to all 3 dishes of that chef, matching real game!)
+        // PerRank post-disk fixed-point closure (includes 全技法 suit & red skill% ambers)
+        if (enableDiskAmber && hasAnyPerRank && dResOut[0] && dResOut[1] && dResOut[2]) {
+          let prePr = countCondTriggers(targetRec9, tQty9, fEqChefs);
+          for (let fp = 0; fp < 2; fp++) {
+            const postChefs = [dResOut[0].finalChef, dResOut[1].finalChef, dResOut[2].finalChef];
+            const postPr = countCondTriggers(targetRec9, tQty9, postChefs);
+            let prChanged = false;
+            for (let k = 0; k < 3; k++) {
+              for (let t = 1; t <= 5; t++) {
+                if (postPr.actualPerRank[k][t] !== prePr.actualPerRank[k][t]) { prChanged = true; break; }
+              }
+            }
+            if (!prChanged) break;
+            prePr = postPr;
+            const rebuiltCoupled = buildCoupledChefs(postPr.actualPerRank, postPr.actualSameSkill, postPr.actualSkillCnt);
+            for (let k = 0; k < 3; k++) {
+              const eqId = targetEqRes.equips[k].id;
+              const se = cloneSkillEffect(rebuiltCoupled[k].skillEffect);
+              if (enableEquip && eqId >= 0) {
+                const ep = equipProtos.find(e => e.id === eqId);
+                if (ep) {
+                  const eqMult = rebuiltCoupled[k].equipMult || (rebuiltCoupled[k].doubleEquip ? 2 : 1);
+                  for (let j = 0; j < ep.effects.length; j++) applyEquipEffectScaled(se, ep.effects[j], null, rebuiltCoupled[k], eqMult);
+                }
+              }
+              fEqChefs[k] = { ...rebuiltCoupled[k], skillEffect: se };
+            }
+            let tot = 0;
+            for (let k = 0; k < 3; k++) {
+              const { maxLevel, info, extraLv } = chefDisks[k];
+              const recObjs3 = [activeRecipes[targetRec9[k * 3]], activeRecipes[targetRec9[k * 3 + 1]], activeRecipes[targetRec9[k * 3 + 2]]];
+              const q3 = [tQty9[k * 3], tQty9[k * 3 + 1], tQty9[k * 3 + 2]];
+              const xCnt = usedX[k];
+              let adjInfo = info.slice();
+              let includeWild = true;
+              if (xCnt > 0) {
+                let rem = xCnt;
+                adjInfo = adjInfo.filter(col => { if (col === 2 && rem > 0) { rem--; return false; } return true; });
+                if (rem > 0) { includeWild = false; rem--; }
+              }
+              const dr = optimizeDiskForSingleChef(calculator, fEqChefs[k], adjInfo, maxLevel, recObjs3, q3, amberCatalog, includeWild, usedSuit[k], extraLv);
+              if (!dr) return null;
+              if (xCnt > 0) {
+                for (let x = 0; x < xCnt; x++) {
+                  dr.ambers.push(`席丰陨(+${dr.effLv}份)`);
+                  dr.slots.push(x < chefDisks[k].greenCnt ? 2 : 0);
+                }
+              }
+              dResOut[k] = dr;
+              tot += dr.totalScore;
+              bs9Out[k * 3] = dr.baseScores3[0];
+              bs9Out[k * 3 + 1] = dr.baseScores3[1];
+              bs9Out[k * 3 + 2] = dr.baseScores3[2];
+            }
+            sAfterDisk = tot;
+          }
+        }
+
+        // 6. 3-Star Condiments: STRICTLY 1 condiment per chef, exact buff-layer ceil scoring!
         let cGainTot = 0;
         const chConds = new Array(9).fill('');
         const chefCondiments = ['', '', ''];
         const cGains9 = new Int32Array(9);
         if (enableCondiment && condimentData && condimentData.K > 0) {
           const { K, bonus, conds } = condimentData;
-          // Top-3 best condiments per chef k
-          const top3Conds = [[], [], []];
+          const topKConds = [[], [], []];
           for (let k = 0; k < 3; k++) {
             const r0 = targetRec9[k * 3], r1 = targetRec9[k * 3 + 1], r2 = targetRec9[k * 3 + 2];
             const bs0 = bs9Out[k * 3], bs1 = bs9Out[k * 3 + 1], bs2 = bs9Out[k * 3 + 2];
-            const best = [{ cid: -1, gain: 0, g0: 0, g1: 0, g2: 0 }];
+            const approxTop = [{ cid: -1, gain: 0 }];
             for (let cid = 0; cid < K; cid++) {
               const off = cid * R;
-              const g0 = bs0 * bonus[off + r0];
-              const g1 = bs1 * bonus[off + r1];
-              const g2 = bs2 * bonus[off + r2];
-              const gSum = g0 + g1 + g2;
-              if (gSum > best[best.length - 1].gain || best.length < 3) {
-                best.push({ cid, gain: gSum, g0, g1, g2 });
-                best.sort((a, b) => b.gain - a.gain);
-                if (best.length > 3) best.length = 3;
+              const gSum = bs0 * bonus[off + r0] + bs1 * bonus[off + r1] + bs2 * bonus[off + r2];
+              if (gSum > approxTop[approxTop.length - 1].gain || approxTop.length < 5) {
+                approxTop.push({ cid, gain: gSum });
+                approxTop.sort((a, b) => b.gain - a.gain);
+                if (approxTop.length > 5) approxTop.length = 5;
               }
             }
-            top3Conds[k] = best;
+            const dr = dResOut[k];
+            const chefForCond = dr ? dr.finalChef : fEqChefs[k];
+            const ambPct3 = dr ? dr.amberPct3 : [0, 0, 0];
+            const pre3 = [0, 1, 2].map(j => {
+              const idx = k * 3 + j;
+              return dr ? dr.dishTotals3[j] : calSinglePriceEnhanced(calculator, chefForCond, new CalRecipe(activeRecipes[targetRec9[idx]], tQty9[idx])) * tQty9[idx];
+            });
+            const exactList = approxTop.map(({ cid }) => {
+              if (cid < 0) return { cid: -1, gain: 0, g: [0, 0, 0] };
+              const off = cid * R;
+              const g = [0, 0, 0];
+              let sum = 0;
+              for (let j = 0; j < 3; j++) {
+                const idx = k * 3 + j;
+                const r = targetRec9[idx];
+                const q = tQty9[idx];
+                const cb = bonus[off + r];
+                if (cb > 0) {
+                  const spFinal = calSinglePriceEnhanced(calculator, chefForCond, new CalRecipe(activeRecipes[r], q), ambPct3[j] + cb);
+                  const diff = spFinal * q - pre3[j];
+                  if (diff > 0) { g[j] = diff; sum += diff; }
+                }
+              }
+              return { cid, gain: sum, g };
+            });
+            exactList.sort((a, b) => b.gain - a.gain);
+            topKConds[k] = exactList;
           }
-          let chosen3 = [top3Conds[0][0], top3Conds[1][0], top3Conds[2][0]];
+          let chosen3 = [topKConds[0][0], topKConds[1][0], topKConds[2][0]];
           if (uniqueCondiment) {
             let bestSum = -1;
-            for (const a of top3Conds[0]) {
-              for (const b of top3Conds[1]) {
+            for (const a of topKConds[0]) {
+              for (const b of topKConds[1]) {
                 if (a.cid >= 0 && b.cid === a.cid) continue;
-                for (const c of top3Conds[2]) {
+                for (const c of topKConds[2]) {
                   if (c.cid >= 0 && (c.cid === a.cid || c.cid === b.cid)) continue;
                   const s = a.gain + b.gain + c.gain;
                   if (s > bestSum) { bestSum = s; chosen3 = [a, b, c]; }
@@ -2001,9 +2124,8 @@ export class OptimizedGodInference {
             if (!pick || pick.cid < 0) continue;
             const cName = conds[pick.cid].name;
             chefCondiments[k] = cName;
-            const gs = [pick.g0, pick.g1, pick.g2];
             for (let j = 0; j < 3; j++) {
-              const gInt = Math.round(gs[j]);
+              const gInt = pick.g[j];
               if (gInt > 0) {
                 cGains9[k * 3 + j] = gInt;
                 chConds[k * 3 + j] = cName;
