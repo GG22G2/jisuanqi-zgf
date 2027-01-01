@@ -1,5 +1,5 @@
 use crate::disk_cond::{
-    optimize_disk_for_single_chef, solve_condiments_1_per_chef, solve_condiments_1_per_chef_exact,
+    optimize_disk_for_single_chef_ex, solve_condiments_1_per_chef, solve_condiments_1_per_chef_exact,
     DiskResult, AMBER_ID_XIFENG, SUIT_ENHANCE,
 };
 use crate::price::{cal_price_and_base_fast, quality_ratio_fast, EffectiveChefTech};
@@ -137,6 +137,8 @@ pub(crate) fn compute_exact_ses_for_team(
 
 /// Strictly evaluate exact FullTeamEval for fixed (team, rec9, eq_ids, ux, usuit),
 /// re-optimizing quantities, exact disk + ambers + suits, and exact 1-condiment-per-chef.
+/// If `req_ppr_opt` is `Some(req_ppr)`, enforces `exact_per_rank` on Partial PerRank chefs
+/// so cross-chef 全技法/skill% amber promotions are preserved through final verification!
 pub(crate) fn eval_exact_fixed_team(
     state: &SolverState,
     team: [usize; 3],
@@ -146,13 +148,60 @@ pub(crate) fn eval_exact_fixed_team(
     usuit: [Option<u8>; 3],
     q_nodes: i32,
     use_max_disk: bool,
+    req_ppr_opt: Option<[i32; 3]>,
     p_scratch: &mut [i32],
 ) -> Option<FullTeamEval> {
-    let (_, mut f_ses) = compute_exact_ses_for_team(state, team, rec9, eq_ids);
     let r_cnt = state.recipes.r_count;
     let [c0, c1, c2] = team;
     let ch3 = [&state.chefs[c0], &state.chefs[c1], &state.chefs[c2]];
     let has_any_per_rank = ch3[0].has_per_rank || ch3[1].has_per_rank || ch3[2].has_per_rank;
+    let has_ppr = [
+        state.cfg.enable_full_auras && ch3[0].partial_per_rank_len > 0,
+        state.cfg.enable_full_auras && ch3[1].partial_per_rank_len > 0,
+        state.cfg.enable_full_auras && ch3[2].partial_per_rank_len > 0,
+    ];
+    let ppr_tier = [
+        ch3[0].partial_per_rank_tier as usize,
+        ch3[1].partial_per_rank_tier as usize,
+        ch3[2].partial_per_rank_tier as usize,
+    ];
+    let exact_pr_for = |k: usize| -> Option<(usize, i32)> {
+        if state.cfg.enable_disk_amber && has_ppr[k] {
+            req_ppr_opt.map(|rp| (ppr_tier[k], rp[k]))
+        } else {
+            None
+        }
+    };
+
+    let mut f_ses = if let Some(req_ppr) = req_ppr_opt {
+        if has_ppr[0] || has_ppr[1] || has_ppr[2] {
+            let (skill_cnt, same_skill) = compute_rec9_skill_counts_and_same(&state.recipes, rec9);
+            let mut pr6 = [[0i32; 6]; 3];
+            for k in 0..3 {
+                if has_ppr[k] {
+                    pr6[k][ppr_tier[k]] = req_ppr[k];
+                }
+            }
+            let coupled = build_coupled_ses(state, team, pr6, same_skill, skill_cnt);
+            let mut out = coupled;
+            for k in 0..3 {
+                if state.cfg.enable_equip && eq_ids[k] >= 0 {
+                    if let Some(eidx) = state.equips.iter().position(|e| e.id == eq_ids[k]) {
+                        out[k] = apply_equip_ops(state, &coupled[k], ch3[k], eidx);
+                    }
+                }
+                if !has_ppr[k] && ch3[k].self_per_rank_len > 0 {
+                    let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+                    out[k] = apply_self_per_rank_fixed_point(state, ch3[k], &out[k], &recs3);
+                }
+            }
+            out
+        } else {
+            compute_exact_ses_for_team(state, team, rec9, eq_ids).1
+        }
+    } else {
+        compute_exact_ses_for_team(state, team, rec9, eq_ids).1
+    };
 
     let mut team_mat_red = [0i8; 47];
     let mut any_mat_red = false;
@@ -273,7 +322,7 @@ pub(crate) fn eval_exact_fixed_team(
                 adj_len += 1;
             }
 
-            let mut dr = optimize_disk_for_single_chef(
+            let mut dr = optimize_disk_for_single_chef_ex(
                 ch3[k],
                 &f_ses[k],
                 &adj_slots[..adj_len],
@@ -286,6 +335,7 @@ pub(crate) fn eval_exact_fixed_team(
                 usuit[k],
                 extra_lv,
                 use_max_disk,
+                exact_pr_for(k),
             )?;
             if x_cnt > 0 {
                 for x in 0..x_cnt {
@@ -312,6 +362,11 @@ pub(crate) fn eval_exact_fixed_team(
             for k in 0..3 {
                 let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
                 cur_pr[k] = count_ranks_from_tech(&state.recipes, &eff_t3[k], &recs3);
+                if let Some(req_ppr) = req_ppr_opt {
+                    if has_ppr[k] {
+                        cur_pr[k][ppr_tier[k]] = req_ppr[k];
+                    }
+                }
             }
             for _fp in 0..2 {
                 let mut post_pr = [[0i32; 6]; 3];
@@ -353,10 +408,10 @@ pub(crate) fn eval_exact_fixed_team(
                         adj_len += 1;
                     }
                     if rem == 0 { adj_slots[adj_len] = 0; adj_len += 1; }
-                    let mut dr = optimize_disk_for_single_chef(
+                    let mut dr = optimize_disk_for_single_chef_ex(
                         ch3[k], &f_ses[k], &adj_slots[..adj_len], max_lv, &state.recipes,
                         &recs3, &q3, &state.price_ambers, &state.skill_ambers,
-                        usuit[k], extra_lv, use_max_disk,
+                        usuit[k], extra_lv, use_max_disk, exact_pr_for(k),
                     )?;
                     if x_cnt > 0 {
                         for x in 0..x_cnt {
@@ -551,7 +606,39 @@ pub(crate) fn optimize_equips_exact_joint(
         }
     }
 
-    // 3. Enumerate all achievable cross-chef partial_per_rank stack vectors
+    // Precompute admissible upper bound on extra tech_pct attainable from disk per chef
+    // (全技法 +15% + up to 3 red/wild skill% ambers at max_lv+extra_lv+2) for zero-loss enumeration & pruning!
+    let mut max_disk_tech_pct3 = [0.0f64; 3];
+    if enable_disk {
+        for k in 0..3 {
+            if !has_ppr[k] {
+                continue;
+            }
+            let max_lv = ch3[k].disk_max_level;
+            let extra_lv = ch3[k].amber_level_bonus;
+            let mut rw_cnt = 0usize;
+            for &col in &adj_slots3[k][..adj_len3[k]] {
+                if col == 1 || col == 0 {
+                    rw_cnt += 1;
+                }
+            }
+            let max_sa_single = state.skill_ambers.iter().fold(0.0f64, |acc, sa| {
+                let mut m = 0.0f64;
+                for a in 0..6 {
+                    if (sa.tech_mask & (1 << a)) != 0 {
+                        let v = (sa.tech_val[a] + sa.amp * ((max_lv + extra_lv + 2 - 1) as f64)) / 100.0;
+                        if v > m {
+                            m = v;
+                        }
+                    }
+                }
+                acc.max(m)
+            });
+            max_disk_tech_pct3[k] = 0.15 + (rw_cnt.min(3) as f64) * max_sa_single;
+        }
+    }
+
+    // 3. Enumerate ALL achievable cross-chef partial_per_rank stack vectors (including +2/+3 post-disk jumps!)
     let mut pr_states: Vec<[i32; 3]> = Vec::with_capacity(8);
     if !has_ppr[0] && !has_ppr[1] && !has_ppr[2] {
         pr_states.push([0, 0, 0]);
@@ -566,10 +653,22 @@ pub(crate) fn optimize_equips_exact_joint(
             }
             let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
             let tier = ppr_tier[k];
+            let disk_ub = max_disk_tech_pct3[k];
+            let with_disk_ub = |base_se: &SkillEffect| -> SkillEffect {
+                let mut s = *base_se;
+                for a in 0..6 {
+                    s.tech_pct[a] += disk_ub;
+                }
+                s
+            };
             let mut m = 0u8;
-            // Naked (no equip)
+            // Naked (no equip), both pre-disk and post-disk upper bound
             m |= 1u8 << count_per_rank3_tier(state, ch3[k], &base_lo[k], &recs3, tier);
             m |= 1u8 << count_per_rank3_tier(state, ch3[k], &base_hi[k], &recs3, tier);
+            if enable_disk && disk_ub > 0.0 {
+                let ub_hi = with_disk_ub(&base_hi[k]);
+                m |= 1u8 << count_per_rank3_tier(state, ch3[k], &ub_hi, &recs3, tier);
+            }
             // All equips touching chef k's dish tech axes
             for (eidx, eq) in state.equips.iter().enumerate() {
                 if (eq.tech_op_mask & dish_skill_mask[k]) == 0 {
@@ -579,11 +678,15 @@ pub(crate) fn optimize_equips_exact_joint(
                 m |= 1u8 << count_per_rank3_tier(state, ch3[k], &se_lo, &recs3, tier);
                 let se_hi = apply_equip_ops(state, &base_hi[k], ch3[k], eidx);
                 m |= 1u8 << count_per_rank3_tier(state, ch3[k], &se_hi, &recs3, tier);
+                if enable_disk && disk_ub > 0.0 {
+                    let ub_hi = with_disk_ub(&se_hi);
+                    m |= 1u8 << count_per_rank3_tier(state, ch3[k], &ub_hi, &recs3, tier);
+                }
             }
             if m == 0 {
                 ach_mask[k] = 1u8;
             } else {
-                // Fill contiguous range [min_r..=max_r] (plus +1 cap 3 for post-disk 全技法/skill amber promotion!)
+                // Fill contiguous range [min_r..=max_r] (already covers +2/+3 post-disk jumps via disk_ub!)
                 let mut min_r = 3u8;
                 let mut max_r = 0u8;
                 for r in 0..=3u8 {
@@ -592,9 +695,8 @@ pub(crate) fn optimize_equips_exact_joint(
                         if r > max_r { max_r = r; }
                     }
                 }
-                let hi_r = if enable_disk { (max_r + 1).min(3) } else { max_r };
                 let mut full_m = 0u8;
-                for r in min_r..=hi_r {
+                for r in min_r..=max_r {
                     full_m |= 1u8 << r;
                 }
                 ach_mask[k] = full_m;
@@ -634,8 +736,8 @@ pub(crate) fn optimize_equips_exact_joint(
     // exact 3-chef joint optimum under unique_equip (needs >= 3), plus runner-ups for scarce qty!
     let keep_k: usize = if unique_cond { 5 } else { 4 };
     let keep_triples: usize = if any_scarce { 3 } else { 1 };
-    let mut top_triples: [(i32, [i32; 3], [Option<u8>; 3]); 3] =
-        [(-1_000_000_000, [-1; 3], [None; 3]); 3];
+    let mut top_triples: [(i32, [i32; 3], [Option<u8>; 3], [i32; 3]); 3] =
+        [(-1_000_000_000, [-1; 3], [None; 3], [0; 3]); 3];
     let mut top_triples_len = 0usize;
 
     for target_ppr in pr_states {
@@ -692,27 +794,20 @@ pub(crate) fn optimize_equips_exact_joint(
             let cond_list = &rel_conds[k];
             let adj_slice = &adj_slots3[k][..adj_len3[k]];
 
-            // Compute upper bound on extra tech_pct attainable from disk (全技法 +15% + red/wild skill% ambers)
-            // so unreachable equips are pruned in 10ns BEFORE calling optimize_disk_for_single_chef!
+            // Use precomputed upper bound (tightened when SUIT_ENHANCE is forced)
             let max_disk_tech_pct: f64 = if enable_disk && has_ppr[k] {
-                let mut rw_cnt = 0usize;
-                for &col in adj_slice {
-                    if col == 1 || col == 0 { rw_cnt += 1; }
+                if suit_policy == Some(SUIT_ENHANCE) {
+                    (max_disk_tech_pct3[k] - 0.15).max(0.0)
+                } else {
+                    max_disk_tech_pct3[k]
                 }
-                let max_sa_single = state.skill_ambers.iter().fold(0.0f64, |acc, sa| {
-                    let mut m = 0.0f64;
-                    for a in 0..6 {
-                        if (sa.tech_mask & (1 << a)) != 0 {
-                            let v = (sa.tech_val[a] + sa.amp * ((max_lv + extra_lv + 2 - 1) as f64)) / 100.0;
-                            if v > m { m = v; }
-                        }
-                    }
-                    acc.max(m)
-                });
-                let suit_pct = if suit_policy == Some(SUIT_ENHANCE) { 0.0 } else { 0.15 };
-                suit_pct + (rw_cnt.min(3) as f64) * max_sa_single
             } else {
                 0.0
+            };
+            let exact_pr_req = if enable_disk && has_ppr[k] {
+                Some((ppr_tier[k], target_ppr[k]))
+            } else {
+                None
             };
 
             let mut eval_and_insert = |eq_id: i32, copies: i16, raw_se: SkillEffect| {
@@ -746,7 +841,7 @@ pub(crate) fn optimize_equips_exact_joint(
                 };
 
                 let (disk_score, suit_id, bs3) = if enable_disk {
-                    match optimize_disk_for_single_chef(
+                    match optimize_disk_for_single_chef_ex(
                         ch3[k],
                         &se,
                         adj_slice,
@@ -759,16 +854,9 @@ pub(crate) fn optimize_equips_exact_joint(
                         suit_policy,
                         extra_lv,
                         use_max_disk,
+                        exact_pr_req,
                     ) {
-                        Some(dr) => {
-                            if has_ppr[k] {
-                                let post_cnt = count_ranks_from_tech(recipes, &dr.final_eff_tech, &recs3)[ppr_tier[k]];
-                                if post_cnt != target_ppr[k] {
-                                    return;
-                                }
-                            }
-                            (dr.total_score, dr.suit_id, dr.base_scores3)
-                        }
+                        Some(dr) => (dr.total_score, dr.suit_id, dr.base_scores3),
                         None => return,
                     }
                 } else {
@@ -913,10 +1001,13 @@ pub(crate) fn optimize_equips_exact_joint(
                         if enable_disk && ux[2] > 0 { Some(c.suit_id) } else { None },
                     ];
 
-                    // Deduplicate by (eq_ids, new_suits)
+                    // Deduplicate by (eq_ids, new_suits, target_ppr)
                     let mut dup = false;
                     for ti in 0..top_triples_len {
-                        if top_triples[ti].1 == eq_ids && top_triples[ti].2 == new_suits {
+                        if top_triples[ti].1 == eq_ids
+                            && top_triples[ti].2 == new_suits
+                            && top_triples[ti].3 == target_ppr
+                        {
                             if joint_score > top_triples[ti].0 {
                                 top_triples[ti].0 = joint_score;
                             }
@@ -941,7 +1032,7 @@ pub(crate) fn optimize_equips_exact_joint(
                             top_triples[pos] = top_triples[pos - 1];
                             pos -= 1;
                         }
-                        top_triples[pos] = (joint_score, eq_ids, new_suits);
+                        top_triples[pos] = (joint_score, eq_ids, new_suits, target_ppr);
                     }
                 }
             }
@@ -951,13 +1042,18 @@ pub(crate) fn optimize_equips_exact_joint(
     // 5. Strict full verification & quantity re-optimization on winning triple(s)
     let mut best_out: Option<FullTeamEval> = None;
     for ti in 0..top_triples_len {
-        let (_, eq_ids, new_suits) = top_triples[ti];
+        let (_, eq_ids, new_suits, req_ppr) = top_triples[ti];
         if eq_ids == cur_ev.equip_ids && new_suits == cur_ev.used_suit {
-            // Only need to re-verify if disk max_search could improve cur_ev (e.g. fast/balanced)
+            // Only need to re-verify if disk max_search or cross-chef PerRank promotion could improve cur_ev
             if top_triples[ti].0 <= cur_ev.grand_total {
                 continue;
             }
         }
+        let req_opt = if has_ppr[0] || has_ppr[1] || has_ppr[2] {
+            Some(req_ppr)
+        } else {
+            None
+        };
         if let Some(ev) = eval_exact_fixed_team(
             state,
             team,
@@ -967,6 +1063,7 @@ pub(crate) fn optimize_equips_exact_joint(
             new_suits,
             q_nodes,
             use_max_disk,
+            req_opt,
             p_scratch,
         ) {
             if ev.grand_total > cur_ev.grand_total

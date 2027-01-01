@@ -99,6 +99,43 @@ pub fn optimize_disk_for_single_chef(
     extra_level_bonus: i16,
     max_search: bool,
 ) -> Option<DiskResult> {
+    optimize_disk_for_single_chef_ex(
+        chef,
+        chef_se,
+        slots,
+        max_level,
+        recipes,
+        recs3,
+        qty3,
+        price_ambers,
+        skill_ambers,
+        forced_suit,
+        extra_level_bonus,
+        max_search,
+        None,
+    )
+}
+
+/// Extended optimizer with optional `exact_per_rank: Option<(min_tier, required_count)>`.
+/// When set, only disk/amber/suit configs whose 3 dishes achieve EXACTLY `required_count`
+/// dishes at `ratio >= min_tier` are accepted — enabling cross-chef Partial PerRank trade-offs
+/// (e.g. sacrificing a few thousand personal points on 全技法/skill% ambers to unlock +15%
+/// base price for all 3 chefs!).
+pub fn optimize_disk_for_single_chef_ex(
+    chef: &ChefData,
+    chef_se: &SkillEffect,
+    slots: &[u8], // length 0..=4 (already adjusted for 席丰陨!)
+    max_level: i16,
+    recipes: &RecipeSoA,
+    recs3: &[usize; 3],
+    qty3: &[i32; 3],
+    price_ambers: &[Vec<PriceAmber>; 4],
+    skill_ambers: &[SkillAmber],
+    forced_suit: Option<u8>,
+    extra_level_bonus: i16,
+    max_search: bool,
+    exact_per_rank: Option<(usize, i32)>,
+) -> Option<DiskResult> {
     let slot_len = slots.len().min(4);
     let mut slot_colors = [0u8; 4];
     for i in 0..slot_len {
@@ -152,17 +189,32 @@ pub fn optimize_disk_for_single_chef(
             let mut eff_base3 = [0.0f64; 3];
             let mut base_mult3 = [0.0f64; 3];
             let mut any_sub_max_rank = false;
+            let mut ratios3 = [0usize; 3];
 
             for d in 0..3 {
                 let ratio = quality_ratio_fast(&eff_tech, recipes, recs3[d]);
                 if ratio == 0 {
                     return None;
                 }
+                ratios3[d] = ratio;
                 if ratio < 5 {
                     any_sub_max_rank = true;
                 }
+            }
+            if let Some((req_tier, req_cnt)) = exact_per_rank {
+                let mut hit = 0i32;
+                for d in 0..3 {
+                    if ratios3[d] >= req_tier {
+                        hit += 1;
+                    }
+                }
+                if hit != req_cnt {
+                    return None;
+                }
+            }
+            for d in 0..3 {
                 let (sp, eff_base, mult, _) = cal_price_base_mult_with_ratio_extra(
-                    chef, &se_test, recipes, recs3[d], qty3[d], ratio, 0.0,
+                    chef, &se_test, recipes, recs3[d], qty3[d], ratios3[d], 0.0,
                 );
                 eff_base3[d] = eff_base;
                 base_mult3[d] = mult;
@@ -317,11 +369,28 @@ pub fn optimize_disk_for_single_chef(
                         }
                         if rw_len >= 3 && best_res.as_ref().map_or(true, |br| br.any_sub_max_rank) {
                             let s2 = rw_slots[2];
-                            for ia in 0..rel_len {
-                                let a = rel[ia];
-                                if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, a), (s2, a)]) {
-                                    if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
-                                        best_res = Some(r3);
+                            if exact_per_rank.is_some() && rel_len <= 8 {
+                                for ia in 0..rel_len {
+                                    let a = rel[ia];
+                                    for ib in ia..rel_len {
+                                        let b = rel[ib];
+                                        for ic in ib..rel_len {
+                                            let c = rel[ic];
+                                            if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, b), (s2, c)]) {
+                                                if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
+                                                    best_res = Some(r3);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                for ia in 0..rel_len {
+                                    let a = rel[ia];
+                                    if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, a), (s2, a)]) {
+                                        if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
+                                            best_res = Some(r3);
+                                        }
                                     }
                                 }
                             }
