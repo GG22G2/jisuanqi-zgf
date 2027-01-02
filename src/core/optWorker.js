@@ -60,6 +60,7 @@ self.onmessage = async (event) => {
         ok: !!ctx,
         anyCoupledSystem: !!(ctx && ctx.anyCoupledSystem),
         enableFullAuras: !!(ctx && ctx.enableFullAuras),
+        underScreenedChefs: ctx && ctx.enableFullAuras ? engine.getUnderScreenedReserveChefs() : [],
         backend,
       });
       return;
@@ -120,7 +121,10 @@ self.onmessage = async (event) => {
       const results = wasmBridge
         ? wasmBridge.scanTriplesRange(msg.chefList, msg.startI0, msg.endI0, msg.maxOut || 320)
         : [];
-      self.postMessage({ type: 'scanDone', reqId, results });
+      const wideResults = (wasmBridge && msg.dualChannel)
+        ? wasmBridge.scanTriplesWideRange(msg.chefList, msg.startI0, msg.endI0, msg.wideMaxOut || msg.maxOut || 260)
+        : [];
+      self.postMessage({ type: 'scanDone', reqId, results, wideResults });
       return;
     }
 
@@ -130,7 +134,10 @@ self.onmessage = async (event) => {
         ? engine.mergeExhaustiveScanSeeds(msg.scanResults, msg.baseBest, testedTeams, msg.maxScanKeep || 1800)
         : [];
       const archTasks = engine.getArchetypeSeeds(msg.baseBest, testedTeams);
-      self.postMessage({ type: 'planDone', reqId, tasks: [...exhaustTasks, ...archTasks] });
+      const wideTasks = (msg.wideScanResults && msg.wideScanResults.length > 0)
+        ? engine.mergeWideRescueSeeds(msg.wideScanResults, msg.baseBest, testedTeams, msg.maxWideKeep || 2000)
+        : [];
+      self.postMessage({ type: 'planDone', reqId, tasks: [...exhaustTasks, ...archTasks, ...wideTasks] });
       return;
     }
 

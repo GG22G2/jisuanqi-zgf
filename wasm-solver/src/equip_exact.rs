@@ -2,6 +2,7 @@ use crate::disk_cond::{
     optimize_disk_for_single_chef_ex, solve_condiments_1_per_chef, solve_condiments_1_per_chef_exact,
     DiskResult, AMBER_ID_XIFENG, SUIT_ENHANCE,
 };
+use crate::lagrangian::{max_price_over_qty, reopt_qty_under_final_prices};
 use crate::price::{cal_price_and_base_fast, quality_ratio_fast, EffectiveChefTech};
 use crate::qty_bb::optimize_quantities;
 use crate::stage2::{
@@ -242,7 +243,11 @@ pub(crate) fn eval_exact_fixed_team(
         for j in 0..3 {
             let r = rec9[k * 3 + j];
             let lim = state.recipes.max_limit[r];
-            let sp = cal_price_and_base_fast(ch3[k], &f_ses[k], &eff_t3[k], &state.recipes, r, lim).0;
+            let sp = if cd3[k] {
+                max_price_over_qty(ch3[k], &f_ses[k], &eff_t3[k], &state.recipes, r, lim + 30, 0.0)
+            } else {
+                cal_price_and_base_fast(ch3[k], &f_ses[k], &eff_t3[k], &state.recipes, r, lim).0
+            };
             if sp <= 0 && !cd3[k] {
                 return None;
             }
@@ -459,7 +464,7 @@ pub(crate) fn eval_exact_fixed_team(
         }
     }
 
-    let (c_gain_tot, chef_cond_ids, cond_gains9) = if state.cfg.enable_condiment && state.cond_k > 0 {
+    let (mut c_gain_tot, mut chef_cond_ids, mut cond_gains9) = if state.cfg.enable_condiment && state.cond_k > 0 {
         solve_condiments_1_per_chef_exact(
             state.cond_k,
             &state.recipes,
@@ -475,6 +480,113 @@ pub(crate) fn eval_exact_fixed_team(
     } else {
         (0, [-1; 3], [0; 9])
     };
+
+    // Upgrade #1A: Final-Price EM Qty Re-Opt (re-allocates scarce ingredients using true post-disk+condiment unit prices!)
+    if let Some(new_qty9) = reopt_qty_under_final_prices(
+        state,
+        ch3,
+        &f_ses,
+        &d_res_out,
+        &chef_cond_ids,
+        &ux,
+        &usuit,
+        rec9,
+        &qty9,
+        mat_red_opt,
+        q_nodes,
+        p_scratch,
+    ) {
+        let mut d_res2: [Option<DiskResult>; 3] = [None, None, None];
+        let mut s_disk2 = 0i32;
+        let mut bs9_2 = [0.0f64; 9];
+        let mut ok2 = true;
+        if enable_disk {
+            for k in 0..3 {
+                let max_lv = ch3[k].disk_max_level;
+                let extra_lv = ch3[k].amber_level_bonus;
+                let orig_slots = ch3[k].disk_slots;
+                let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
+                let q3 = [new_qty9[k * 3], new_qty9[k * 3 + 1], new_qty9[k * 3 + 2]];
+                let x_cnt = ux[k];
+                let mut adj_slots = [0u8; 4];
+                let mut adj_len = 0usize;
+                let mut rem = x_cnt;
+                for &col in &orig_slots {
+                    if col == 2 && rem > 0 { rem -= 1; continue; }
+                    adj_slots[adj_len] = col;
+                    adj_len += 1;
+                }
+                if rem == 0 { adj_slots[adj_len] = 0; adj_len += 1; }
+                if let Some(mut dr) = optimize_disk_for_single_chef_ex(
+                    ch3[k], &f_ses[k], &adj_slots[..adj_len], max_lv, &state.recipes,
+                    &recs3, &q3, &state.price_ambers, &state.skill_ambers,
+                    usuit[k], extra_lv, use_max_disk, exact_pr_for(k),
+                ) {
+                    if x_cnt > 0 {
+                        for x in 0..x_cnt {
+                            let idx = dr.slot_len as usize;
+                            if idx < 4 {
+                                dr.amber_ids[idx] = AMBER_ID_XIFENG;
+                                dr.slot_colors[idx] = if x < ch3[k].disk_green_cnt { 2 } else { 0 };
+                                dr.slot_len += 1;
+                            }
+                        }
+                    }
+                    s_disk2 += dr.total_score;
+                    bs9_2[k * 3] = dr.base_scores3[0];
+                    bs9_2[k * 3 + 1] = dr.base_scores3[1];
+                    bs9_2[k * 3 + 2] = dr.base_scores3[2];
+                    d_res2[k] = Some(dr);
+                } else {
+                    ok2 = false;
+                    break;
+                }
+            }
+        } else {
+            for i in 0..9 {
+                let k = i / 3;
+                let r = rec9[i];
+                let (sp, eb, ratio) =
+                    cal_price_and_base_fast(ch3[k], &f_ses[k], &eff_t3[k], &state.recipes, r, new_qty9[i]);
+                if ratio == 0 || sp <= 0 { ok2 = false; break; }
+                s_disk2 += sp * new_qty9[i];
+                bs9_2[i] = eb * (new_qty9[i] as f64);
+            }
+        }
+        if ok2 {
+            let (cg2, cids2, cg9_2) = if state.cfg.enable_condiment && state.cond_k > 0 {
+                solve_condiments_1_per_chef_exact(
+                    state.cond_k, &state.recipes, &state.cond_bonus,
+                    ch3, &f_ses, &d_res2, rec9, &new_qty9, &bs9_2, state.cfg.unique_condiment,
+                )
+            } else {
+                (0, [-1; 3], [0; 9])
+            };
+            if s_disk2 + cg2 > s_after_disk + c_gain_tot {
+                qty9 = new_qty9;
+                d_res_out = d_res2;
+                s_after_disk = s_disk2;
+                c_gain_tot = cg2;
+                chef_cond_ids = cids2;
+                cond_gains9 = cg9_2;
+                for k in 0..3 {
+                    if let Some(ref dr) = d_res_out[k] {
+                        dish_pre_cond9[k * 3] = dr.dish_totals3[0];
+                        dish_pre_cond9[k * 3 + 1] = dr.dish_totals3[1];
+                        dish_pre_cond9[k * 3 + 2] = dr.dish_totals3[2];
+                    } else {
+                        for j in 0..3 {
+                            let idx = k * 3 + j;
+                            let sp = cal_price_and_base_fast(
+                                ch3[k], &f_ses[k], &eff_t3[k], &state.recipes, rec9[idx], qty9[idx],
+                            ).0;
+                            dish_pre_cond9[idx] = sp * qty9[idx];
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     Some(FullTeamEval {
         grand_total: s_after_disk + c_gain_tot,

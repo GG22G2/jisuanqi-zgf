@@ -14,6 +14,84 @@ pub const SUIT_ENHANCE: u8 = 2;   // 强化玉
 pub const AMBER_ID_XIFENG: u16 = 65534;
 pub const AMBER_ID_NONE: u16 = 65535;
 
+/// Apply a DiskResult's suit (品级至上 / 全技法) and red skill-% ambers onto `base_se`.
+pub fn apply_disk_tech_to_se(
+    base_se: &SkillEffect,
+    dr: &DiskResult,
+    skill_ambers: &[SkillAmber],
+) -> SkillEffect {
+    let mut se = *base_se;
+    if dr.suit_id == SUIT_RANK {
+        se.excess_rank[3] += 0.15;
+        se.excess_rank[4] += 0.15;
+        se.excess_rank[5] += 0.20;
+    } else if dr.suit_id == SUIT_ALL_SKILL {
+        for a in 0..6 {
+            se.tech_pct[a] += 0.15;
+        }
+    }
+    let lv_m1 = (dr.eff_lv - 1) as f64;
+    for s in 0..(dr.slot_len as usize).min(4) {
+        let aid = dr.amber_ids[s];
+        if aid >= AMBER_ID_XIFENG {
+            continue;
+        }
+        if let Some(sa) = skill_ambers.iter().find(|x| x.amber_id == aid) {
+            for a in 0..6 {
+                if (sa.tech_mask & (1 << a)) != 0 {
+                    se.tech_pct[a] += (sa.tech_val[a] + sa.amp * lv_m1) / 100.0;
+                }
+            }
+        }
+    }
+    se
+}
+
+/// Evaluate exact total price-amber buff percentage from `dr` for any single recipe `r`.
+#[inline]
+pub fn eval_disk_price_amber_pct(
+    dr: &DiskResult,
+    recipes: &RecipeSoA,
+    price_ambers: &[Vec<PriceAmber>; 4],
+    r: usize,
+) -> f64 {
+    let lv_m1 = (dr.eff_lv - 1) as f64;
+    let sm = recipes.skill_mask[r];
+    let fl = recipes.flavor_idx[r];
+    let rar = recipes.rarity[r];
+    let mut total_pct = 0.0f64;
+
+    for s in 0..(dr.slot_len as usize).min(4) {
+        let aid = dr.amber_ids[s];
+        if aid >= AMBER_ID_XIFENG {
+            continue;
+        }
+        let col = dr.slot_colors[s] as usize;
+        let search_cols: &[usize] = if col >= 1 && col <= 3 { &[col] } else { &[1, 2, 3] };
+        'find_amb: for &sc in search_cols {
+            for amb in &price_ambers[sc] {
+                if amb.amber_id == aid {
+                    for e in 0..(amb.eff_cnt as usize) {
+                        let kind = amb.eff_kind[e];
+                        let mask = amb.eff_mask[e];
+                        let hit = match kind {
+                            0 => (sm & mask) != 0,
+                            1 => fl < 6 && ((1u8 << fl) & mask) != 0,
+                            2 => rar <= 5 && ((1u8 << rar) & mask) != 0,
+                            _ => false,
+                        };
+                        if hit {
+                            total_pct += (amb.eff_val[e] + amb.amp * lv_m1) / 100.0;
+                        }
+                    }
+                    break 'find_amb;
+                }
+            }
+        }
+    }
+    total_pct
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct DiskResult {
     pub total_score: i32,
@@ -344,18 +422,18 @@ pub fn optimize_disk_for_single_chef_ex(
                 }
                 if rw_len >= 2 {
                     let s1 = rw_slots[1];
-                    if max_search {
-                        let dish_tech_mask = recipes.skill_mask[recs3[0]]
-                            | recipes.skill_mask[recs3[1]]
-                            | recipes.skill_mask[recs3[2]];
-                        let mut rel = [0usize; 32];
-                        let mut rel_len = 0usize;
-                        for (a, sa) in skill_ambers.iter().enumerate() {
-                            if (sa.tech_mask & dish_tech_mask) != 0 && rel_len < 32 {
-                                rel[rel_len] = a;
-                                rel_len += 1;
-                            }
+                    let dish_tech_mask = recipes.skill_mask[recs3[0]]
+                        | recipes.skill_mask[recs3[1]]
+                        | recipes.skill_mask[recs3[2]];
+                    let mut rel = [0usize; 32];
+                    let mut rel_len = 0usize;
+                    for (a, sa) in skill_ambers.iter().enumerate() {
+                        if (sa.tech_mask & dish_tech_mask) != 0 && rel_len < 32 {
+                            rel[rel_len] = a;
+                            rel_len += 1;
                         }
+                    }
+                    if max_search {
                         for ia in 0..rel_len {
                             let a = rel[ia];
                             for ib in ia..rel_len {
@@ -367,39 +445,39 @@ pub fn optimize_disk_for_single_chef_ex(
                                 }
                             }
                         }
-                        if rw_len >= 3 && best_res.as_ref().map_or(true, |br| br.any_sub_max_rank) {
-                            let s2 = rw_slots[2];
-                            if exact_per_rank.is_some() && rel_len <= 8 {
-                                for ia in 0..rel_len {
-                                    let a = rel[ia];
-                                    for ib in ia..rel_len {
-                                        let b = rel[ib];
-                                        for ic in ib..rel_len {
-                                            let c = rel[ic];
-                                            if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, b), (s2, c)]) {
-                                                if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
-                                                    best_res = Some(r3);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                for ia in 0..rel_len {
-                                    let a = rel[ia];
-                                    if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, a), (s2, a)]) {
-                                        if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
-                                            best_res = Some(r3);
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     } else {
                         for a in 0..skill_ambers.len() {
                             if let Some(r2) = score_with_skill_ambers(&[(s0, a), (s1, a)]) {
                                 if best_res.as_ref().map_or(true, |b| r2.total_score > b.total_score) {
                                     best_res = Some(r2);
+                                }
+                            }
+                        }
+                    }
+                    if max_search && rw_len >= 3 && best_res.as_ref().map_or(true, |br| br.any_sub_max_rank) {
+                        let s2 = rw_slots[2];
+                        if rel_len <= 8 {
+                            for ia in 0..rel_len {
+                                let a = rel[ia];
+                                for ib in ia..rel_len {
+                                    let b = rel[ib];
+                                    for ic in ib..rel_len {
+                                        let c = rel[ic];
+                                        if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, b), (s2, c)]) {
+                                            if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
+                                                best_res = Some(r3);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for ia in 0..rel_len {
+                                let a = rel[ia];
+                                if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, a), (s2, a)]) {
+                                    if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
+                                        best_res = Some(r3);
+                                    }
                                 }
                             }
                         }

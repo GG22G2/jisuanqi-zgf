@@ -1,5 +1,6 @@
 mod disk_cond;
 mod equip_exact;
+mod lagrangian;
 mod price;
 mod qty_bb;
 mod stage01;
@@ -258,7 +259,8 @@ pub extern "C" fn eval_team_deep(
     for i in 0..9 {
         rec9[i] = r9_raw[i] as usize;
     }
-    let mut best_ev = stage2::evaluate_full_team_ex(st, c0 as usize, c1 as usize, c2 as usize, rec9, false, false);
+    let (mut best_head_ev, mut best_upg_ev) =
+        stage2::evaluate_full_team_pair(st, c0 as usize, c1 as usize, c2 as usize, rec9, false, false);
     let t0 = c0 as usize;
     let t1 = c1 as usize;
     let t2 = c2 as usize;
@@ -279,38 +281,93 @@ pub extern "C" fn eval_team_deep(
             if cnt_next == 1 && st.chefs[p[2]].next_len > 0 {
                 continue;
             }
-            if let Some(cand) = stage2::evaluate_full_team_ex(st, p[0], p[1], p[2], rec9, false, false) {
-                if best_ev.as_ref().map_or(true, |b| cand.grand_total > b.grand_total) {
-                    best_ev = Some(cand);
+            let (cand_h, cand_u) =
+                stage2::evaluate_full_team_pair(st, p[0], p[1], p[2], rec9, false, false);
+            if let Some(ch) = cand_h {
+                if best_head_ev.as_ref().map_or(true, |b| ch.grand_total > b.grand_total) {
+                    best_head_ev = Some(ch);
+                }
+            }
+            if let Some(cu) = cand_u {
+                if best_upg_ev.as_ref().map_or(true, |b| cu.grand_total > b.grand_total) {
+                    best_upg_ev = Some(cu);
                 }
             }
         }
     } else if st.cfg.deep_search_mode {
         // Multi-start reverse chef order breaks 1-opt/席丰陨 greedy slot-order bias!
-        if let Some(cand) = stage2::evaluate_full_team_ex(st, t2, t1, t0, rec9, false, false) {
-            if best_ev.as_ref().map_or(true, |b| cand.grand_total > b.grand_total) {
-                best_ev = Some(cand);
+        let (cand_h, cand_u) =
+            stage2::evaluate_full_team_pair(st, t2, t1, t0, rec9, false, false);
+        if let Some(ch) = cand_h {
+            if best_head_ev.as_ref().map_or(true, |b| ch.grand_total > b.grand_total) {
+                best_head_ev = Some(ch);
+            }
+        }
+        if let Some(cu) = cand_u {
+            if best_upg_ev.as_ref().map_or(true, |b| cu.grand_total > b.grand_total) {
+                best_upg_ev = Some(cu);
             }
         }
     }
-    // In max mode, run Exact-Objective Final Polish ONCE on the winning seat ordering & recipes!
+
+    // Strict-superset post-polish: apply exact post-pass to BOTH the exact HEAD winner
+    // and the additive upgraded winner (when distinct), then take max(final_head, final_upg)!
+    let mut best_ev: Option<stage2::FullTeamEval> = None;
+    let same_winner = match (&best_head_ev, &best_upg_ev) {
+        (Some(h), Some(u)) => h.team == u.team && h.rec9 == u.rec9 && h.grand_total == u.grand_total,
+        _ => false,
+    };
+
     if st.cfg.max_search_mode {
-        if let Some(ref b) = best_ev {
-            if let Some(polished) = stage2::evaluate_full_team_ex(st, b.team[0], b.team[1], b.team[2], b.rec9, false, true) {
-                if polished.grand_total > b.grand_total {
-                    best_ev = Some(polished);
+        if let Some(mut h) = best_head_ev {
+            if let Some(polished) = stage2::evaluate_full_team_base(st, h.team[0], h.team[1], h.team[2], h.rec9, false, true) {
+                if polished.grand_total > h.grand_total {
+                    h = polished;
+                }
+            }
+            best_ev = Some(h);
+        }
+        if !same_winner {
+            if let Some(mut u) = best_upg_ev {
+                if let Some(polished) = stage2::evaluate_full_team_ex(st, u.team[0], u.team[1], u.team[2], u.rec9, false, true) {
+                    if polished.grand_total > u.grand_total {
+                        u = polished;
+                    }
+                }
+                if best_ev.as_ref().map_or(true, |b| u.grand_total > b.grand_total) {
+                    best_ev = Some(u);
                 }
             }
         }
     } else if st.cfg.enable_equip {
         // In 极速 & 均衡 tiers: run exact full-462-equip + 3-chef joint unique matching + PerRank
-        // cross-chef polish ONCE on the winning seat ordering (~1-2ms per team, negligible overhead!)
-        if let Some(ref b) = best_ev {
-            let mut p_buf = vec![0i32; 3 * st.recipes.r_count];
-            if let Some(eq_ev) = equip_exact::optimize_equips_exact_joint(st, b, 2500, &mut p_buf) {
-                if eq_ev.grand_total > b.grand_total {
-                    best_ev = Some(eq_ev);
+        // cross-chef polish ONCE on the exact HEAD winner AND on the upgraded winner if distinct!
+        let mut p_buf = vec![0i32; 3 * st.recipes.r_count];
+        if let Some(mut h) = best_head_ev {
+            if let Some(eq_ev) = equip_exact::optimize_equips_exact_joint(st, &h, 2500, &mut p_buf) {
+                if eq_ev.grand_total > h.grand_total {
+                    h = eq_ev;
                 }
+            }
+            best_ev = Some(h);
+        }
+        if !same_winner {
+            if let Some(mut u) = best_upg_ev {
+                if let Some(eq_ev) = equip_exact::optimize_equips_exact_joint(st, &u, 2500, &mut p_buf) {
+                    if eq_ev.grand_total > u.grand_total {
+                        u = eq_ev;
+                    }
+                }
+                if best_ev.as_ref().map_or(true, |b| u.grand_total > b.grand_total) {
+                    best_ev = Some(u);
+                }
+            }
+        }
+    } else {
+        best_ev = best_head_ev;
+        if let Some(u) = best_upg_ev {
+            if best_ev.as_ref().map_or(true, |b| u.grand_total > b.grand_total) {
+                best_ev = Some(u);
             }
         }
     }
@@ -379,6 +436,53 @@ pub extern "C" fn scan_triples_range(
         }
     }
     let res = triple_scan::scan_triples_range(
+        st,
+        &chef_list,
+        start_i0 as usize,
+        end_i0 as usize,
+        max_out as usize,
+    );
+    let cap = (max_out as usize) + n;
+    let out = unsafe { slice::from_raw_parts_mut(out_ptr, cap * 4) };
+    let written = res.len().min(cap);
+    for i in 0..written {
+        let (sc, c0, c1, c2) = res[i];
+        let b = i * 4;
+        out[b] = sc as u32;
+        out[b + 1] = c0 as u32;
+        out[b + 2] = c1 as u32;
+        out[b + 3] = c2 as u32;
+    }
+    written as u32
+}
+
+/// Channel-2 Wide & Synergy-Aware Exhaustive C(N, 3) Rescue Scanner export (128 recipes + top8 + full 席丰陨 upside).
+#[no_mangle]
+pub extern "C" fn scan_triples_wide_range(
+    chef_ids_ptr: *const u16,
+    chef_cnt: u32,
+    start_i0: u32,
+    end_i0: u32,
+    max_out: u32,
+    out_ptr: *mut u32,
+) -> u32 {
+    let st = match unsafe { state_ref() } {
+        Some(s) => s,
+        None => return 0,
+    };
+    let n = chef_cnt as usize;
+    if n < 3 {
+        return 0;
+    }
+    let raw_ids = unsafe { slice::from_raw_parts(chef_ids_ptr, n) };
+    let mut chef_list = Vec::with_capacity(n);
+    for &id in raw_ids {
+        let idx = id as usize;
+        if idx < st.chefs.len() {
+            chef_list.push(idx);
+        }
+    }
+    let res = triple_scan::scan_triples_wide_range(
         st,
         &chef_list,
         start_i0 as usize,

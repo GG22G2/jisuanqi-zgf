@@ -741,6 +741,34 @@ export class WasmSolverBridge {
     }
   }
 
+  scanTriplesWideRange(chefList, startI0, endI0, maxOut = 260) {
+    const n = chefList.length;
+    if (n < 3 || startI0 >= endI0 || !this.ex.scan_triples_wide_range) return [];
+    const inBytes = n * 2;
+    const outCap = (maxOut + n) * 4;
+    const outBytes = outCap * 4;
+    const inPtr = this.ex.wasm_alloc(inBytes);
+    const outPtr = this.ex.wasm_alloc(outBytes);
+    try {
+      const inArr = new Uint16Array(this.ex.memory.buffer, inPtr, n);
+      for (let i = 0; i < n; i++) inArr[i] = chefList[i];
+      const written = this.ex.scan_triples_wide_range(inPtr, n, startI0, endI0, maxOut, outPtr);
+      const outArr = new Uint32Array(this.ex.memory.buffer, outPtr, written * 4);
+      const res = new Array(written);
+      for (let i = 0; i < written; i++) {
+        const b = i * 4;
+        res[i] = {
+          score: outArr[b] | 0,
+          team: [outArr[b + 1], outArr[b + 2], outArr[b + 3]],
+        };
+      }
+      return res;
+    } finally {
+      this.ex.wasm_free(inPtr, inBytes);
+      this.ex.wasm_free(outPtr, outBytes);
+    }
+  }
+
   _decodeFullTeamOut() {
     const out = new Int32Array(this.ex.memory.buffer, this._deepOutPtr, 128);
     const grandTotal = out[0];

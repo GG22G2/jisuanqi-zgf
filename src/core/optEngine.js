@@ -2365,6 +2365,26 @@ export class OptimizedGodInference {
     return { baseBest, anyCoupledSystem };
   }
 
+  getUnderScreenedReserveChefs() {
+    const { ownChefs, specialCache, diskMap } = this._ctx;
+    const out = [];
+    for (let c = 0; c < ownChefs.length; c++) {
+      const sc = specialCache[c];
+      const ch = ownChefs[c];
+      const d = diskMap ? diskMap.get(ch.disk) : null;
+      const greenCnt = d && d.info ? d.info.filter(x => x === 2).length : 0;
+      const isUnderScreened =
+        (sc && (
+          sc.perSkills.length > 0
+          || sc.sameSkills.length > 0
+          || sc.perRanks.some(e => e.condition === 'Partial')
+        ))
+        || greenCnt >= 2;
+      if (isUnderScreened) out.push(c);
+    }
+    return out;
+  }
+
   getScanChefList(maxChefs = 240) {
     const { ownChefs, specialCache, prob } = this._ctx;
     const { C, R, P, maxLimit } = prob;
@@ -2436,6 +2456,61 @@ export class OptimizedGodInference {
       if (testedTeams.has(key) || !isDiverse([c0, c1, c2])) continue;
       testedTeams.add(key);
       recordPairs([c0, c1, c2]);
+      tasks.push({ team: [c0, c1, c2], rec9: baseRecArr });
+    }
+    return tasks;
+  }
+
+  /**
+   * Channel-2 Strict-Superset Wide Rescue Merge (S_seed_new = S_seed_old ∪ S_wide_extra).
+   * Runs strictly AFTER Channel-1 `mergeExhaustiveScanSeeds` and `getArchetypeSeeds`,
+   * appending up to `maxExtra` unseen dark-horse teams from the 128-recipe / top8 / full-席丰陨 scan.
+   */
+  mergeWideRescueSeeds(wideResults, baseBest, testedTeams, maxExtra = 2000) {
+    if (!wideResults || wideResults.length === 0 || maxExtra <= 0) return [];
+    const baseRecArr = Array.from(baseBest.recipes);
+    wideResults.sort((a, b) => b.score - a.score);
+    const tasks = [];
+    const pairCounts = new Map();
+    const recordPairs = (team) => {
+      const s = team.slice().sort((a, b) => a - b);
+      for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+        pairCounts.set(pk, (pairCounts.get(pk) || 0) + 1);
+      }
+    };
+    const isDiverse = (team) => {
+      const s = team.slice().sort((a, b) => a - b);
+      for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+        if ((pairCounts.get(pk) || 0) >= 3) return false;
+      }
+      return true;
+    };
+
+    const pureQuota = Math.min(Math.ceil(maxExtra * 0.5), maxExtra);
+    for (let i = 0; i < wideResults.length && tasks.length < pureQuota; i++) {
+      const [c0, c1, c2] = wideResults[i].team;
+      if (c0 === c1 || c0 === c2 || c1 === c2) continue;
+      const key = this.getTeamKey(c0, c1, c2);
+      if (testedTeams.has(key)) continue;
+      testedTeams.add(key);
+      recordPairs([c0, c1, c2]);
+      tasks.push({ team: [c0, c1, c2], rec9: baseRecArr });
+    }
+    for (let i = 0; i < wideResults.length && tasks.length < maxExtra; i++) {
+      const [c0, c1, c2] = wideResults[i].team;
+      if (c0 === c1 || c0 === c2 || c1 === c2) continue;
+      const key = this.getTeamKey(c0, c1, c2);
+      if (testedTeams.has(key) || !isDiverse([c0, c1, c2])) continue;
+      testedTeams.add(key);
+      recordPairs([c0, c1, c2]);
+      tasks.push({ team: [c0, c1, c2], rec9: baseRecArr });
+    }
+    for (let i = 0; i < wideResults.length && tasks.length < maxExtra; i++) {
+      const [c0, c1, c2] = wideResults[i].team;
+      if (c0 === c1 || c0 === c2 || c1 === c2) continue;
+      const key = this.getTeamKey(c0, c1, c2);
+      if (testedTeams.has(key)) continue;
+      testedTeams.add(key);
       tasks.push({ team: [c0, c1, c2], rec9: baseRecArr });
     }
     return tasks;
