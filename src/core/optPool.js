@@ -1,4 +1,5 @@
 import { OptimizedGodInference } from './optEngine.js';
+import { probeWebGPU, runChannelScanWebGPU } from './webgpuScanner.js';
 
 let activeWorkers = [];
 let activePendingCancel = [];
@@ -13,7 +14,7 @@ function nowMs() {
 function getWorkerCount(calConfig) {
   if (calConfig && calConfig.workerCount > 0) return calConfig.workerCount;
   const hc = typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 4;
-  return Math.min(8, Math.max(2, hc - 1));
+  return Math.min(16, Math.max(2, hc - 1));
 }
 
 async function loadWasmBytes() {
@@ -240,17 +241,25 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
     }
     activeWorkers = workers;
 
-    // 1. Parallel Worker Initialization (each Worker instantiates its own ~487KB WASM instance)
-    const initResults = await Promise.all(
-      workers.map(w => callWorker(w, {
-        type: 'init',
-        officialData: plainOfficial,
-        myData: plainMy,
-        rule: plainRule,
-        calConfig: plainCfg,
-        wasmBytes,
-      }))
-    );
+    // 1. Parallel Worker Initialization + WebGPU Hardware Capability Probe
+    const searchTierPreview = resolveSearchTier(plainCfg.searchDepth);
+    const gpuProbePromise = (searchTierPreview === 2 && plainCfg.enableFullAuras)
+      ? probeWebGPU().catch(() => ({ supported: false, reason: 'probe exception' }))
+      : Promise.resolve({ supported: false, reason: 'not needed for tier' });
+
+    const [initResults, gpuCtx] = await Promise.all([
+      Promise.all(
+        workers.map(w => callWorker(w, {
+          type: 'init',
+          officialData: plainOfficial,
+          myData: plainMy,
+          rule: plainRule,
+          calConfig: plainCfg,
+          wasmBytes,
+        }))
+      ),
+      gpuProbePromise,
+    ]);
     if (isCancelled()) return null;
     if (!initResults[0] || !initResults[0].ok) return null;
 
@@ -258,7 +267,13 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
     const underScreenedSet = new Set((initResults[0] && initResults[0].underScreenedChefs) || []);
     const hasUnderScreenedChef = (team) =>
       underScreenedSet.has(team[0]) || underScreenedSet.has(team[1]) || underScreenedSet.has(team[2]);
-    activeBackend = usingWasm ? 'WASM·SIMD' : 'JS';
+    let usedWebGPU = false;
+    const gpuTag = (gpuCtx && gpuCtx.supported && gpuCtx.adapterLabel && gpuCtx.adapterLabel !== 'WebGPU')
+      ? `WASM·SIMD + WebGPU(${gpuCtx.adapterLabel})`
+      : 'WASM·SIMD + WebGPU';
+    activeBackend = usingWasm
+      ? ((gpuCtx && gpuCtx.supported && searchTierPreview === 2 && plainCfg.enableFullAuras) ? gpuTag : 'WASM·SIMD')
+      : 'JS';
     const searchTier = resolveSearchTier(plainCfg.searchDepth);
     const isMax = usingWasm && searchTier === 2;
     const isBalanced = usingWasm && searchTier === 1;
@@ -349,61 +364,164 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
     let scanResults = [];
     let wideScanResults = [];
     if (isMax && plainCfg.enableFullAuras) {
-      const chefPlan = await callWorker(workers[0], { type: 'getScanChefs', maxChefs: 240 });
+      const chefPlan = await callWorker(workers[0], { type: 'getScanChefs', maxChefs: 0 });
       if (isCancelled()) return null;
       const chefList = (chefPlan && chefPlan.chefList) || [];
       const nScan = chefList.length;
       if (nScan >= 3) {
         const totalCombos = Math.floor((nScan * (nScan - 1) * (nScan - 2)) / 6);
-        emitProgress(
-          6,
-          `阶段 2/${totalStages} · 双通道全量 C(${nScan},3) 厨师空间穷举`,
-          `${workerCount} 核 ${activeBackend} 双通道穷举扫描全量 ${totalCombos.toLocaleString()} 组三厨组合（64菜原通道 ∪ 128菜宽池补录）...`,
-          true,
-        );
-        // Dynamic work-stealing over small i0 ranges (balances triangular loop sizes across all cores!)
-        const chunks = [];
         const step = 4;
-        for (let s = 0; s < nScan - 2; s += step) {
-          chunks.push([s, Math.min(nScan - 2, s + step)]);
-        }
-        let nextC = 0;
-        let doneC = 0;
-        const mergedScan = [];
-        const mergedWideScan = [];
-        const scanRunner = async (wi) => {
-          while (!isCancelled()) {
-            const ci = nextC++;
-            if (ci >= chunks.length) break;
-            const [s0, e0] = chunks[ci];
-            const msg = await callWorker(workers[wi], {
-              type: 'scanTriples',
-              chefList,
-              startI0: s0,
-              endI0: e0,
-              maxOut: 260,
-              dualChannel: true,
-              wideMaxOut: 260,
-            });
-            if (isCancelled()) break;
-            const arr = (msg && msg.results) || [];
-            for (let j = 0; j < arr.length; j++) mergedScan.push(arr[j]);
-            const wArr = (msg && msg.wideResults) || [];
-            for (let j = 0; j < wArr.length; j++) mergedWideScan.push(wArr[j]);
-            doneC++;
-            const pct = 6 + 9 * (doneC / chunks.length);
+        let gpuStage2Ok = false;
+
+        if (gpuCtx && gpuCtx.supported && !gpuCtx.isLost()) {
+          try {
             emitProgress(
-              pct,
-              `阶段 2/${totalStages} · 双通道全量 C(${nScan},3) 厨师空间穷举`,
-              `${workerCount} 核 ${activeBackend} 已扫描 ${doneC}/${chunks.length} 片（总计 ${totalCombos.toLocaleString()} 组）`,
-              doneC === chunks.length,
+              6,
+              `阶段 2/${totalStages} · WebGPU 双通道全量 C(${nScan},3) 穷举`,
+              `WebGPU[${gpuCtx.adapterLabel}]（绑定上限 ${gpuCtx.maxStorageMB}MB / 缓冲上限 ${gpuCtx.maxBufferMB}MB）构建零损双精度扫描载荷...`,
+              true,
             );
+            const payloadMsg = await callWorker(workers[0], {
+              type: 'buildScanGpuPayloads',
+              chefList,
+              dualChannel: true,
+            });
+            if (isCancelled()) return null;
+            if (payloadMsg && payloadMsg.payloadCh1 && payloadMsg.payloadCh2) {
+              const runCpuOverflow = async (overflowShards, isWide) => {
+                const extra = [];
+                for (const sh of overflowShards) {
+                  const s0 = sh * step;
+                  const e0 = Math.min(nScan - 2, s0 + step);
+                  const msg = await callWorker(workers[0], {
+                    type: 'scanTriples',
+                    chefList,
+                    startI0: s0,
+                    endI0: e0,
+                    maxOut: 260,
+                    dualChannel: isWide,
+                    wideMaxOut: 260,
+                  });
+                  if (isCancelled()) return null;
+                  const arr = isWide ? ((msg && msg.wideResults) || []) : ((msg && msg.results) || []);
+                  for (let j = 0; j < arr.length; j++) extra.push(arr[j]);
+                }
+                return extra;
+              };
+
+              const ch1Out = await runChannelScanWebGPU(
+                gpuCtx,
+                payloadMsg.payloadCh1,
+                260,
+                step,
+                (done, tot) => {
+                  const pct = 6 + 4.5 * (done / tot);
+                  emitProgress(
+                    pct,
+                    `阶段 2/${totalStages} · WebGPU 原通道 C(${nScan},3) 穷举`,
+                    `WebGPU 64菜原通道（48位双浮点零损）：${done.toLocaleString()}/${tot.toLocaleString()} 组`,
+                  );
+                },
+                isCancelled,
+              );
+              if (isCancelled()) return null;
+
+              const ch2Out = await runChannelScanWebGPU(
+                gpuCtx,
+                payloadMsg.payloadCh2,
+                260,
+                step,
+                (done, tot) => {
+                  const pct = 10.5 + 4.5 * (done / tot);
+                  emitProgress(
+                    pct,
+                    `阶段 2/${totalStages} · WebGPU 宽池通道 C(${nScan},3) 穷举`,
+                    `WebGPU 128菜宽池通道（48位双浮点零损）：${done.toLocaleString()}/${tot.toLocaleString()} 组`,
+                    done === tot,
+                  );
+                },
+                isCancelled,
+              );
+              if (isCancelled()) return null;
+
+              if (ch1Out && ch2Out) {
+                scanResults = ch1Out.results;
+                wideScanResults = ch2Out.results;
+                if (ch1Out.overflowShards.length > 0) {
+                  const ov1 = await runCpuOverflow(ch1Out.overflowShards, false);
+                  if (isCancelled()) return null;
+                  for (let j = 0; j < ov1.length; j++) scanResults.push(ov1[j]);
+                }
+                if (ch2Out.overflowShards.length > 0) {
+                  const ov2 = await runCpuOverflow(ch2Out.overflowShards, true);
+                  if (isCancelled()) return null;
+                  for (let j = 0; j < ov2.length; j++) wideScanResults.push(ov2[j]);
+                }
+                gpuStage2Ok = true;
+                usedWebGPU = true;
+              }
+            }
+          } catch (_gpuErr) {
+            // Transparent automatic fallback to N-core WASM·SIMD if WebGPU fails or loses device!
+            gpuStage2Ok = false;
+            usedWebGPU = false;
+            activeBackend = 'WASM·SIMD';
+            scanResults = [];
+            wideScanResults = [];
           }
-        };
-        await Promise.all(workers.map((_, wi) => scanRunner(wi)));
-        if (isCancelled()) return null;
-        scanResults = mergedScan;
-        wideScanResults = mergedWideScan;
+        }
+
+        if (!gpuStage2Ok) {
+          activeBackend = usingWasm ? 'WASM·SIMD' : 'JS';
+          emitProgress(
+            6,
+            `阶段 2/${totalStages} · 双通道全量 C(${nScan},3) 厨师空间穷举`,
+            `${workerCount} 核 ${activeBackend} 双通道穷举扫描全量 ${totalCombos.toLocaleString()} 组三厨组合（64菜原通道 ∪ 128菜宽池补录）...`,
+            true,
+          );
+          // Dynamic work-stealing over small i0 ranges (balances triangular loop sizes across all cores!)
+          const chunks = [];
+          for (let s = 0; s < nScan - 2; s += step) {
+            chunks.push([s, Math.min(nScan - 2, s + step)]);
+          }
+          let nextC = 0;
+          let doneC = 0;
+          const mergedScan = [];
+          const mergedWideScan = [];
+          const scanRunner = async (wi) => {
+            while (!isCancelled()) {
+              const ci = nextC++;
+              if (ci >= chunks.length) break;
+              const [s0, e0] = chunks[ci];
+              const msg = await callWorker(workers[wi], {
+                type: 'scanTriples',
+                chefList,
+                startI0: s0,
+                endI0: e0,
+                maxOut: 260,
+                dualChannel: true,
+                wideMaxOut: 260,
+              });
+              if (isCancelled()) break;
+              const arr = (msg && msg.results) || [];
+              for (let j = 0; j < arr.length; j++) mergedScan.push(arr[j]);
+              const wArr = (msg && msg.wideResults) || [];
+              for (let j = 0; j < wArr.length; j++) mergedWideScan.push(wArr[j]);
+              doneC++;
+              const pct = 6 + 9 * (doneC / chunks.length);
+              emitProgress(
+                pct,
+                `阶段 2/${totalStages} · 双通道全量 C(${nScan},3) 厨师空间穷举`,
+                `${workerCount} 核 ${activeBackend} 已扫描 ${doneC}/${chunks.length} 片（总计 ${totalCombos.toLocaleString()} 组）`,
+                doneC === chunks.length,
+              );
+            }
+          };
+          await Promise.all(workers.map((_, wi) => scanRunner(wi)));
+          if (isCancelled()) return null;
+          scanResults = mergedScan;
+          wideScanResults = mergedWideScan;
+        }
       }
     }
 
@@ -771,7 +889,15 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
     bestFormatted.meta.workersUsed = workerCount;
     bestFormatted.meta.teamsScreened = teamsScreened;
     bestFormatted.meta.deepPolished = totalDeepPolished;
-    bestFormatted.meta.backend = activeBackend;
+    bestFormatted.meta.backend = usedWebGPU ? gpuTag : activeBackend;
+    bestFormatted.meta.usedWebGPU = usedWebGPU;
+    if (usedWebGPU && gpuCtx) {
+      bestFormatted.meta.gpuLimits = {
+        maxStorageMB: gpuCtx.maxStorageMB,
+        maxBufferMB: gpuCtx.maxBufferMB,
+        adapterLabel: gpuCtx.adapterLabel,
+      };
+    }
 
     globalBestScore = bestFormatted.score;
     emitProgress(100, '计算完成', `${workerCount} 核 ${activeBackend} · 初筛 ${teamsScreened} 组 · 精修 ${totalDeepPolished} 组 · 耗时 ${elapsedMs}ms`, true);

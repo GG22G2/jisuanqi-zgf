@@ -2624,6 +2624,7 @@ pub fn optimize_team_ultra(
             best = ev;
         }
     }
+    let mut phase_a_converged_c0 = false;
     for cycle in 0..2usize {
         let prev_gt = best.grand_total;
         ut.run_same_skill_enforced(state, &mut best, &mut p_buf);
@@ -2632,6 +2633,9 @@ pub fn optimize_team_ultra(
         ut.run_ils_ruin_recreate(state, &mut best, &mut p_buf, cycle);
         ut.exact_polish_full(state, &mut best, true, &mut p_buf);
         if best.grand_total <= prev_gt {
+            if cycle == 0 {
+                phase_a_converged_c0 = true;
+            }
             break;
         }
     }
@@ -2645,22 +2649,41 @@ pub fn optimize_team_ultra(
     // =========================================================================
     let phase_a_best = best.clone();
     let [b0, b1, b2] = best.team;
+    let mut from_phase_a = false;
     let mut best_b = match evaluate_full_team_ex(state, b0, b1, b2, init_rec9, false, false) {
         Some(ev_plus) if ev_plus.rec9 != phase_a_best.rec9 => ev_plus,
-        _ => best,
+        _ => {
+            from_phase_a = true;
+            best
+        }
     };
-    if let Some(ev) = ut.eval_exhaustive_x(state, &best_b.rec9, best_b.equip_ids, 4000, &mut p_buf) {
-        if ev.grand_total > best_b.grand_total {
-            best_b = ev;
+    if !from_phase_a {
+        if let Some(ev) = ut.eval_exhaustive_x(state, &best_b.rec9, best_b.equip_ids, 4000, &mut p_buf) {
+            if ev.grand_total > best_b.grand_total {
+                best_b = ev;
+            }
         }
     }
     for cycle in 0..2usize {
         let prev_gt = best_b.grand_total;
-        ut.run_same_skill_enforced(state, &mut best_b, &mut p_buf);
+        let skip_dup_c0 = cycle == 0 && from_phase_a && phase_a_converged_c0;
+        if !skip_dup_c0 {
+            ut.run_same_skill_enforced(state, &mut best_b, &mut p_buf);
+        }
         ut.run_per_skill_sweep(state, &mut best_b, &mut p_buf);
         ut.run_disk_cond_equip_clustered(state, &mut best_b, &mut p_buf);
         ut.run_cap_aware_280(state, &mut best_b, &mut p_buf);
         ut.run_lagrangian_9_upgrade(state, &mut best_b, &mut p_buf);
+        // Bit-exact short-circuit: when Phase A already converged in cycle 0 on this exact state
+        // AND none of the 4 new Ultra+ operators changed `best_b`, re-running the deterministic
+        // Phase-A cycle-0 operators on the exact same state is guaranteed to be a no-op!
+        if skip_dup_c0
+            && best_b.grand_total == prev_gt
+            && best_b.rec9 == phase_a_best.rec9
+            && best_b.equip_ids == phase_a_best.equip_ids
+        {
+            break;
+        }
         ut.run_equip_prototype_multistart(state, &mut best_b, &mut p_buf);
         ut.run_condiment_clustered_search(state, &mut best_b, &mut p_buf);
         ut.run_ils_ruin_recreate(state, &mut best_b, &mut p_buf, cycle);

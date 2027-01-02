@@ -319,6 +319,9 @@ pub struct SolverState {
     pub scratch_eq_p: Vec<i32>,
     pub scratch_in_set: Vec<u8>,
     pub scratch_used_r: Vec<u8>,
+    // Cached Stage-2 C(N,3) preprocessing tables (built once per chef_list, bit-exact across shards!)
+    pub scan_cache_ch1: Option<crate::triple_scan::ScanCacheCh1>,
+    pub scan_cache_ch2: Option<crate::triple_scan::ScanCacheCh2>,
 }
 
 struct Cursor<'a> {
@@ -803,5 +806,7 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
         scratch_eq_p: vec![0i32; 3 * r_count],
         scratch_in_set: vec![0u8; r_count],
         scratch_used_r: vec![0u8; r_count],
+        scan_cache_ch1: None,
+        scan_cache_ch2: None,
     })
 }

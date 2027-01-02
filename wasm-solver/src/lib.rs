@@ -419,7 +419,7 @@ pub extern "C" fn scan_triples_range(
     max_out: u32,
     out_ptr: *mut u32,
 ) -> u32 {
-    let st = match unsafe { state_ref() } {
+    let st = match unsafe { state_mut() } {
         Some(s) => s,
         None => return 0,
     };
@@ -466,7 +466,7 @@ pub extern "C" fn scan_triples_wide_range(
     max_out: u32,
     out_ptr: *mut u32,
 ) -> u32 {
-    let st = match unsafe { state_ref() } {
+    let st = match unsafe { state_mut() } {
         Some(s) => s,
         None => return 0,
     };
@@ -501,6 +501,49 @@ pub extern "C" fn scan_triples_wide_range(
         out[b + 3] = c2 as u32;
     }
     written as u32
+}
+
+/// Export bit-exact binary GPU buffers for Stage 2 Channel 1 (`channel == 0`) or Channel 2 (`channel == 1`).
+/// Allocates an owned buffer returned via pointer; writes byte length to `out_len_ptr`.
+/// Caller frees it via `wasm_free(ptr, byte_len)`.
+#[no_mangle]
+pub extern "C" fn build_scan_gpu_payload(
+    channel: u32,
+    chef_ids_ptr: *const u16,
+    chef_cnt: u32,
+    out_len_ptr: *mut u32,
+) -> *mut u8 {
+    let st = match unsafe { state_mut() } {
+        Some(s) => s,
+        None => return std::ptr::null_mut(),
+    };
+    let n = chef_cnt as usize;
+    if n < 3 {
+        return std::ptr::null_mut();
+    }
+    let raw_ids = unsafe { slice::from_raw_parts(chef_ids_ptr, n) };
+    let mut chef_list = Vec::with_capacity(n);
+    for &id in raw_ids {
+        let idx = id as usize;
+        if idx < st.chefs.len() {
+            chef_list.push(idx);
+        }
+    }
+    let words = triple_scan::export_scan_gpu_payload(st, channel, &chef_list);
+    if words.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let byte_len = words.len() * 4;
+    let mut bytes = Vec::<u8>::with_capacity(byte_len);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let ptr = bytes.as_mut_ptr();
+    std::mem::forget(bytes);
+    if !out_len_ptr.is_null() {
+        unsafe { *out_len_ptr = byte_len as u32; }
+    }
+    ptr
 }
 
 fn write_full_eval_out(ev: &stage2::FullTeamEval, out_ptr: *mut i32) {

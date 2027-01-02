@@ -769,6 +769,31 @@ export class WasmSolverBridge {
     }
   }
 
+  buildScanGpuPayload(channel, chefList) {
+    const n = chefList.length;
+    if (n < 3 || !this.ex.build_scan_gpu_payload) return null;
+    const inBytes = n * 2;
+    const inPtr = this.ex.wasm_alloc(inBytes);
+    const lenPtr = this.ex.wasm_alloc(4);
+    let bufPtr = 0;
+    let byteLen = 0;
+    try {
+      const inArr = new Uint16Array(this.ex.memory.buffer, inPtr, n);
+      for (let i = 0; i < n; i++) inArr[i] = chefList[i];
+      bufPtr = this.ex.build_scan_gpu_payload(channel ? 1 : 0, inPtr, n, lenPtr);
+      byteLen = new Uint32Array(this.ex.memory.buffer, lenPtr, 1)[0];
+      if (!bufPtr || byteLen < 64) return null;
+      // Copy out of WASM linear memory so it can be transferred cleanly from Worker to main thread
+      const copy = new Uint8Array(byteLen);
+      copy.set(new Uint8Array(this.ex.memory.buffer, bufPtr, byteLen));
+      return copy.buffer;
+    } finally {
+      if (bufPtr && byteLen) this.ex.wasm_free(bufPtr, byteLen);
+      this.ex.wasm_free(inPtr, inBytes);
+      this.ex.wasm_free(lenPtr, 4);
+    }
+  }
+
   _decodeFullTeamOut() {
     const out = new Int32Array(this.ex.memory.buffer, this._deepOutPtr, 128);
     const grandTotal = out[0];

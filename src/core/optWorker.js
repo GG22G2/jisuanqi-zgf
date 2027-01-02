@@ -112,8 +112,18 @@ self.onmessage = async (event) => {
     }
 
     if (type === 'getScanChefs') {
-      const chefList = engine.getScanChefList(msg.maxChefs || 240);
+      const chefList = engine.getScanChefList(msg.maxChefs ?? 0);
       self.postMessage({ type: 'scanChefsDone', reqId, chefList });
+      return;
+    }
+
+    if (type === 'buildScanGpuPayloads') {
+      const p0 = wasmBridge ? wasmBridge.buildScanGpuPayload(0, msg.chefList) : null;
+      const p1 = (wasmBridge && msg.dualChannel) ? wasmBridge.buildScanGpuPayload(1, msg.chefList) : null;
+      const transfer = [];
+      if (p0) transfer.push(p0);
+      if (p1) transfer.push(p1);
+      self.postMessage({ type: 'scanGpuPayloadsDone', reqId, payloadCh1: p0, payloadCh2: p1 }, transfer);
       return;
     }
 

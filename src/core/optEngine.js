@@ -2385,7 +2385,7 @@ export class OptimizedGodInference {
     return out;
   }
 
-  getScanChefList(maxChefs = 240) {
+  getScanChefList(maxChefs = 0) {
     const { ownChefs, specialCache, prob } = this._ctx;
     const { C, R, P, maxLimit } = prob;
     const soloRev = new Int32Array(C);
@@ -2416,7 +2416,7 @@ export class OptimizedGodInference {
     soloOnly.sort((a, b) => soloRev[b] - soloRev[a]);
     // Place outgoing-aura chefs FIRST so Rust inner loop hits Fast Path 1/2 maximally!
     const combined = [...outgoing, ...soloOnly];
-    return combined.slice(0, Math.min(combined.length, maxChefs));
+    return (maxChefs > 0 && combined.length > maxChefs) ? combined.slice(0, maxChefs) : combined;
   }
 
   mergeExhaustiveScanSeeds(scanResults, baseBest, testedTeams, maxKeep = 1800) {

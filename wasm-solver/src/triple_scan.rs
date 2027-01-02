@@ -3,41 +3,138 @@ use crate::stage2::{apply_equip_ops, build_coupled_ses};
 use crate::types::{SkillEffect, SolverState};
 
 const TOP_R: usize = 64;
-const MAX_SCAN_CHEFS: usize = 240;
 
 #[derive(Copy, Clone)]
-struct TopRecEntry {
-    r: usize,
-    skill_mask: u8,
-    rarity: u8,
-    base_cap: i32,
-    mat_len: u8,
-    mat_ids: [u8; 6],
-    mat_qtys: [i16; 6],
+pub struct TopRecEntry {
+    pub r: usize,
+    pub skill_mask: u8,
+    pub rarity: u8,
+    pub base_cap: i32,
+    pub mat_len: u8,
+    pub mat_ids: [u8; 6],
+    pub mat_qtys: [i16; 6],
 }
 
-/// Exhaustive C(N, 3) 3-Chef Synergy Scanner (Rust WASM SIMD128, zero heap alloc in inner loop!).
-/// Scans ALL combinations `(c0, c1, c2)` where `i0 in start_i0..end_i0`, `i1 in (i0+1)..N`, `i2 in (i1+1)..N`
-/// over the top `N <= 240` chefs (100% of 5★ + 100% of aura/special chefs!).
-///
-/// Output format in `out_ptr` (u32 array, up to `max_out * 4` u32s):
-/// Each entry = `[score as u32, c0 as u32, c1 as u32, c2 as u32]` (already in optimal Next-aura seating!).
-/// Returns number of entries written.
-pub fn scan_triples_range(
+pub struct ScanCacheCh1 {
+    pub chef_list: Vec<usize>,
+    pub kr: usize,
+    pub top_recs: [TopRecEntry; TOP_R],
+    pub best_eq_idx: Vec<usize>,
+    pub has_outgoing: Vec<bool>,
+    pub disk_lv: Vec<i16>,
+    pub x_hint_bon: Vec<i32>,
+    pub solo_se: Vec<SkillEffect>,
+    pub solo_top6: Vec<[(u8, i32, i32); 6]>,
+    pub solo_len: Vec<usize>,
+}
+
+pub struct ScanCacheCh2 {
+    pub chef_list: Vec<usize>,
+    pub kr: usize,
+    pub top_recs: [TopRecEntry; TOP_R_WIDE],
+    pub best_eq_idx: Vec<usize>,
+    pub has_outgoing: Vec<bool>,
+    pub disk_lv: Vec<i16>,
+    pub x_hint_bon: Vec<i32>,
+    pub solo_se: Vec<SkillEffect>,
+    pub solo_top8: Vec<[(u8, i32, i32); 8]>,
+    pub solo_len: Vec<usize>,
+}
+
+#[inline(always)]
+fn top6_for_chef(
     state: &SolverState,
-    chef_list: &[usize],
-    start_i0: usize,
-    end_i0: usize,
-    max_out: usize,
-) -> Vec<(i32, usize, usize, usize)> {
-    let n = chef_list.len().min(MAX_SCAN_CHEFS);
-    let r_cnt = state.recipes.r_count;
-    if n < 3 || r_cnt < 9 || start_i0 >= n || max_out == 0 {
-        return Vec::new();
+    top_recs: &[TopRecEntry; TOP_R],
+    kr: usize,
+    c: usize,
+    se: &SkillEffect,
+    d_lv: i16,
+    x_bon: i32,
+    mat_red: &[i8; 47],
+    any_red: bool,
+    steam_boost: bool,
+    out: &mut [(u8, i32, i32); 6],
+) -> usize {
+    let ch = &state.chefs[c];
+    let recipes = &state.recipes;
+    let mats = &state.materials;
+    let enable_disk = state.cfg.enable_disk_amber;
+    let enable_cond = state.cfg.enable_condiment;
+    let et = EffectiveChefTech::from(ch, se);
+    let mut len = 0usize;
+    let mut min_v = 0i32;
+
+    for ri in 0..kr {
+        let tr = unsafe { top_recs.get_unchecked(ri) };
+        let r = tr.r;
+        let sp0 = cal_full_proxy_single_price_fast(
+            ch,
+            se,
+            &et,
+            recipes,
+            r,
+            recipes.max_limit[r],
+            enable_disk,
+            enable_cond,
+            &state.best_cond_bonus,
+            d_lv,
+        );
+        if sp0 <= 0 {
+            continue;
+        }
+        let sp = if steam_boost && (tr.skill_mask & 32) != 0 {
+            sp0 + (sp0 >> 3)
+        } else {
+            sp0
+        };
+        let mut cap = tr.base_cap + x_bon + se.self_max_limit[tr.rarity as usize] as i32;
+        let ml = tr.mat_len as usize;
+        for j in 0..ml {
+            let mid = tr.mat_ids[j] as usize;
+            let mq = if any_red && mat_red[mid] > 0 {
+                (tr.mat_qtys[j] as i32 - mat_red[mid] as i32).max(1)
+            } else {
+                tr.mat_qtys[j] as i32
+            };
+            let av = mats[mid] / mq;
+            if av < cap {
+                cap = av;
+                if cap == 0 { break; }
+            }
+        }
+        if cap <= 0 {
+            continue;
+        }
+        let v = sp * cap;
+        if len < 6 {
+            let mut pos = len;
+            len += 1;
+            while pos > 0 && v > out[pos - 1].2 {
+                out[pos] = out[pos - 1];
+                pos -= 1;
+            }
+            out[pos] = (ri as u8, sp0, v);
+            if len == 6 {
+                min_v = out[5].2;
+            }
+        } else if v > min_v {
+            let mut pos = 5;
+            while pos > 0 && v > out[pos - 1].2 {
+                out[pos] = out[pos - 1];
+                pos -= 1;
+            }
+            out[pos] = (ri as u8, sp0, v);
+            min_v = out[5].2;
+        }
     }
-    let end_i0 = end_i0.min(n.saturating_sub(2));
-    if start_i0 >= end_i0 {
-        return Vec::new();
+    len
+}
+
+fn build_scan_cache_ch1(state: &SolverState, chef_list: &[usize]) -> Option<ScanCacheCh1> {
+    let n = chef_list.len();
+    let r_cnt = state.recipes.r_count;
+    if n < 3 || r_cnt < 9 {
+        return None;
     }
 
     let recipes = &state.recipes;
@@ -48,7 +145,6 @@ pub fn scan_triples_range(
     let enable_full_auras = state.cfg.enable_full_auras;
 
     // 1. Select Top-64 contest recipes packed into L1-cache-friendly contiguous array!
-    //    (44 by max total revenue + 12 by scarcity efficiency + 8 top Steam/high-base recipes)
     let mut rec_max_tot = vec![0i32; r_cnt];
     let mut rec_scarce = vec![0.0f64; r_cnt];
     let mut rec_steam_tot = vec![0i32; r_cnt];
@@ -119,7 +215,7 @@ pub fn scan_triples_range(
 
     let kr = picked_r.len();
     if kr < 9 {
-        return Vec::new();
+        return None;
     }
     let mut top_recs = [TopRecEntry {
         r: 0,
@@ -143,8 +239,7 @@ pub fn scan_triples_range(
         };
     }
 
-    // 2. Precompute per-chef best representative 3★ equip index (takes < 2ms total across all N chefs!)
-    //    AND precompute per-chef outgoing-aura flag + disk/xifeng cap hints!
+    // 2. Precompute per-chef best representative 3★ equip index + outgoing-aura flag + disk/xifeng hints
     let mut best_eq_idx = vec![usize::MAX; n];
     let mut has_outgoing = vec![false; n];
     let mut disk_lv = vec![0i16; n];
@@ -168,7 +263,6 @@ pub fn scan_triples_range(
                 || ch.partial_mat_red.iter().any(|&v| v > 0));
 
         if enable_equip && !state.fast_equip_indices.is_empty() {
-            // Find single best equip from fast_equip_indices for chef c on top 64 recipes
             let base_se = ch.naked_se;
             let eval_top3 = |se: &SkillEffect| -> i32 {
                 let et = EffectiveChefTech::from(ch, se);
@@ -212,95 +306,104 @@ pub fn scan_triples_range(
         }
     }
 
-    // Helper: compute Top-6 `(ri, sp, est_val)` for 1 chef on the 64 packed recipes!
-    #[inline(always)]
-    fn top6_for_chef(
-        state: &SolverState,
-        top_recs: &[TopRecEntry; TOP_R],
-        kr: usize,
-        c: usize,
-        se: &SkillEffect,
-        d_lv: i16,
-        x_bon: i32,
-        mat_red: &[i8; 47],
-        any_red: bool,
-        steam_boost: bool,
-        out: &mut [(u8, i32, i32); 6],
-    ) -> usize {
+    let mut solo_se = Vec::with_capacity(n);
+    let mut solo_top6 = vec![[(0u8, 0i32, i32::default()); 6]; n];
+    let mut solo_len = vec![0usize; n];
+    for i in 0..n {
+        let c = chef_list[i];
         let ch = &state.chefs[c];
-        let recipes = &state.recipes;
-        let mats = &state.materials;
-        let enable_disk = state.cfg.enable_disk_amber;
-        let enable_cond = state.cfg.enable_condiment;
-        let et = EffectiveChefTech::from(ch, se);
-        let mut len = 0usize;
-        let mut min_v = 0i32;
-
-        for ri in 0..kr {
-            let tr = unsafe { top_recs.get_unchecked(ri) };
-            let r = tr.r;
-            let sp0 = cal_full_proxy_single_price_fast(
-                ch,
-                se,
-                &et,
-                recipes,
-                r,
-                recipes.max_limit[r],
-                enable_disk,
-                enable_cond,
-                &state.best_cond_bonus,
-                d_lv,
-            );
-            if sp0 <= 0 {
-                continue;
-            }
-            let sp = if steam_boost && (tr.skill_mask & 32) != 0 {
-                sp0 + (sp0 >> 3)
-            } else {
-                sp0
-            };
-            let mut cap = tr.base_cap + x_bon + se.self_max_limit[tr.rarity as usize] as i32;
-            let ml = tr.mat_len as usize;
-            for j in 0..ml {
-                let mid = tr.mat_ids[j] as usize;
-                let mq = if any_red && mat_red[mid] > 0 {
-                    (tr.mat_qtys[j] as i32 - mat_red[mid] as i32).max(1)
-                } else {
-                    tr.mat_qtys[j] as i32
-                };
-                let av = mats[mid] / mq;
-                if av < cap {
-                    cap = av;
-                    if cap == 0 { break; }
-                }
-            }
-            if cap <= 0 {
-                continue;
-            }
-            let v = sp * cap;
-            if len < 6 {
-                let mut pos = len;
-                len += 1;
-                while pos > 0 && v > out[pos - 1].2 {
-                    out[pos] = out[pos - 1];
-                    pos -= 1;
-                }
-                out[pos] = (ri as u8, sp0, v);
-                if len == 6 {
-                    min_v = out[5].2;
-                }
-            } else if v > min_v {
-                let mut pos = 5;
-                while pos > 0 && v > out[pos - 1].2 {
-                    out[pos] = out[pos - 1];
-                    pos -= 1;
-                }
-                out[pos] = (ri as u8, sp0, v);
-                min_v = out[5].2;
+        let mut se = if enable_equip { ch.naked_se } else { ch.base_se };
+        if ch.self_per_rank_len > 0 {
+            let s = ch.self_per_rank_start as usize;
+            let e = s + ch.self_per_rank_len as usize;
+            for op in &state.aura_ops[s..e] {
+                se.apply_op(op, ch.tag_mask, 3);
             }
         }
-        len
+        if enable_equip && best_eq_idx[i] != usize::MAX {
+            se = apply_equip_ops(state, &se, ch, best_eq_idx[i]);
+        }
+        let any_self_red = ch.self_mat_red.iter().any(|&v| v > 0);
+        solo_len[i] = top6_for_chef(
+            state,
+            &top_recs,
+            kr,
+            c,
+            &se,
+            disk_lv[i],
+            x_hint_bon[i],
+            &ch.self_mat_red,
+            any_self_red,
+            false,
+            &mut solo_top6[i],
+        );
+        solo_se.push(se);
     }
+
+    Some(ScanCacheCh1 {
+        chef_list: chef_list[..n].to_vec(),
+        kr,
+        top_recs,
+        best_eq_idx,
+        has_outgoing,
+        disk_lv,
+        x_hint_bon,
+        solo_se,
+        solo_top6,
+        solo_len,
+    })
+}
+
+pub fn ensure_scan_cache_ch1<'a>(
+    state: &'a mut SolverState,
+    chef_list: &[usize],
+) -> bool {
+    let n = chef_list.len();
+    let hit = state
+        .scan_cache_ch1
+        .as_ref()
+        .map_or(false, |c| c.chef_list.as_slice() == &chef_list[..n]);
+    if !hit {
+        state.scan_cache_ch1 = build_scan_cache_ch1(state, &chef_list[..n]);
+    }
+    state.scan_cache_ch1.is_some()
+}
+
+/// Exhaustive C(N, 3) 3-Chef Synergy Scanner (Rust WASM SIMD128, zero heap alloc in inner loop!).
+/// Uses cached preprocessing from `SolverState::scan_cache_ch1` (100% bit-identical across shards).
+pub fn scan_triples_range(
+    state: &mut SolverState,
+    chef_list: &[usize],
+    start_i0: usize,
+    end_i0: usize,
+    max_out: usize,
+) -> Vec<(i32, usize, usize, usize)> {
+    let n = chef_list.len();
+    let r_cnt = state.recipes.r_count;
+    if n < 3 || r_cnt < 9 || start_i0 >= n || max_out == 0 {
+        return Vec::new();
+    }
+    let end_i0 = end_i0.min(n.saturating_sub(2));
+    if start_i0 >= end_i0 {
+        return Vec::new();
+    }
+    if !ensure_scan_cache_ch1(state, &chef_list[..n]) {
+        return Vec::new();
+    }
+    let cache = state.scan_cache_ch1.as_ref().unwrap();
+    let kr = cache.kr;
+    let top_recs = &cache.top_recs;
+    let best_eq_idx = &cache.best_eq_idx;
+    let has_outgoing = &cache.has_outgoing;
+    let disk_lv = &cache.disk_lv;
+    let x_hint_bon = &cache.x_hint_bon;
+    let solo_se = &cache.solo_se;
+    let solo_top6 = &cache.solo_top6;
+    let solo_len = &cache.solo_len;
+
+    let mats = &state.materials;
+    let enable_equip = state.cfg.enable_equip;
+    let enable_full_auras = state.cfg.enable_full_auras;
 
     // Fast greedy 9-dish material-aware score from 3 chefs' Top-6 lists (L1 stack-only, ~0.2us!)
     #[inline(always)]
@@ -428,41 +531,6 @@ pub fn scan_triples_range(
             min_keep = best_heap[max_out - 1].0;
         }
     };
-
-    // Precompute solo (no-teammate-aura) Top-6 for every chef i in 0..n as ultra-fast fallback cache!
-    let mut solo_se = Vec::with_capacity(n);
-    let mut solo_top6 = vec![[(0u8, 0i32, 0i32); 6]; n];
-    let mut solo_len = vec![0usize; n];
-    for i in 0..n {
-        let c = chef_list[i];
-        let ch = &state.chefs[c];
-        let mut se = if enable_equip { ch.naked_se } else { ch.base_se };
-        if ch.self_per_rank_len > 0 {
-            let s = ch.self_per_rank_start as usize;
-            let e = s + ch.self_per_rank_len as usize;
-            for op in &state.aura_ops[s..e] {
-                se.apply_op(op, ch.tag_mask, 3);
-            }
-        }
-        if enable_equip && best_eq_idx[i] != usize::MAX {
-            se = apply_equip_ops(state, &se, ch, best_eq_idx[i]);
-        }
-        let any_self_red = ch.self_mat_red.iter().any(|&v| v > 0);
-        solo_len[i] = top6_for_chef(
-            state,
-            &top_recs,
-            kr,
-            c,
-            &se,
-            disk_lv[i],
-            x_hint_bon[i],
-            &ch.self_mat_red,
-            any_self_red,
-            false,
-            &mut solo_top6[i],
-        );
-        solo_se.push(se);
-    }
 
     // Main exhaustive C(N, 3) loop for i0 in start_i0..end_i0!
     for i0 in start_i0..end_i0 {
@@ -741,26 +809,100 @@ pub fn scan_triples_range(
 
 const TOP_R_WIDE: usize = 128;
 
-/// Channel-2 Wide & Synergy-Aware Exhaustive C(N, 3) Rescue Scanner (strict-superset companion to `scan_triples_range`).
-/// Never replaces Channel-1's 1800 slots; instead surfaces dark-horse teams missed by TOP_R=64 / top6 / conservative x_hint:
-/// - Expands packed recipe pool to `TOP_R_WIDE = 128` (`u128` bitmask) ranked by full proxy price + abundant-cap + scarcity + 6-tech + Steam.
-/// - Uses `top8` per chef instead of `top6` so shared-ingredient/recipe collisions have deeper fallbacks.
-/// - Accounts for wild-slot + 强化玉 `席丰陨` upside (`(disk_green_cnt + 1) * (disk_lv + bonus)`) and stronger Steam/PerSkill stacking.
-pub fn scan_triples_wide_range(
+#[inline(always)]
+fn top8_for_chef(
     state: &SolverState,
-    chef_list: &[usize],
-    start_i0: usize,
-    end_i0: usize,
-    max_out: usize,
-) -> Vec<(i32, usize, usize, usize)> {
-    let n = chef_list.len().min(MAX_SCAN_CHEFS);
-    let r_cnt = state.recipes.r_count;
-    if n < 3 || r_cnt < 9 || start_i0 >= n || max_out == 0 {
-        return Vec::new();
+    top_recs: &[TopRecEntry; TOP_R_WIDE],
+    kr: usize,
+    c: usize,
+    se: &SkillEffect,
+    d_lv: i16,
+    x_bon: i32,
+    mat_red: &[i8; 47],
+    any_red: bool,
+    steam_boost: bool,
+    out: &mut [(u8, i32, i32); 8],
+) -> usize {
+    let ch = &state.chefs[c];
+    let recipes = &state.recipes;
+    let mats = &state.materials;
+    let enable_disk = state.cfg.enable_disk_amber;
+    let enable_cond = state.cfg.enable_condiment;
+    let et = EffectiveChefTech::from(ch, se);
+    let mut len = 0usize;
+    let mut min_v = 0i32;
+
+    for ri in 0..kr {
+        let tr = unsafe { top_recs.get_unchecked(ri) };
+        let r = tr.r;
+        let sp0 = cal_full_proxy_single_price_fast(
+            ch,
+            se,
+            &et,
+            recipes,
+            r,
+            recipes.max_limit[r],
+            enable_disk,
+            enable_cond,
+            &state.best_cond_bonus,
+            d_lv,
+        );
+        if sp0 <= 0 {
+            continue;
+        }
+        let sp = if steam_boost && (tr.skill_mask & 32) != 0 {
+            sp0 + (sp0 >> 3) + (sp0 >> 5)
+        } else {
+            sp0
+        };
+        let mut cap = tr.base_cap + x_bon + se.self_max_limit[tr.rarity as usize] as i32;
+        let ml = tr.mat_len as usize;
+        for j in 0..ml {
+            let mid = tr.mat_ids[j] as usize;
+            let mq = if any_red && mat_red[mid] > 0 {
+                (tr.mat_qtys[j] as i32 - mat_red[mid] as i32).max(1)
+            } else {
+                tr.mat_qtys[j] as i32
+            };
+            let av = mats[mid] / mq;
+            if av < cap {
+                cap = av;
+                if cap == 0 { break; }
+            }
+        }
+        if cap <= 0 {
+            continue;
+        }
+        let v = sp * cap;
+        if len < 8 {
+            let mut pos = len;
+            len += 1;
+            while pos > 0 && v > out[pos - 1].2 {
+                out[pos] = out[pos - 1];
+                pos -= 1;
+            }
+            out[pos] = (ri as u8, sp0, v);
+            if len == 8 {
+                min_v = out[7].2;
+            }
+        } else if v > min_v {
+            let mut pos = 7;
+            while pos > 0 && v > out[pos - 1].2 {
+                out[pos] = out[pos - 1];
+                pos -= 1;
+            }
+            out[pos] = (ri as u8, sp0, v);
+            min_v = out[7].2;
+        }
     }
-    let end_i0 = end_i0.min(n.saturating_sub(2));
-    if start_i0 >= end_i0 {
-        return Vec::new();
+    len
+}
+
+fn build_scan_cache_ch2(state: &SolverState, chef_list: &[usize]) -> Option<ScanCacheCh2> {
+    let n = chef_list.len();
+    let r_cnt = state.recipes.r_count;
+    if n < 3 || r_cnt < 9 {
+        return None;
     }
 
     let recipes = &state.recipes;
@@ -770,7 +912,6 @@ pub fn scan_triples_wide_range(
     let enable_equip = state.cfg.enable_equip;
     let enable_full_auras = state.cfg.enable_full_auras;
 
-    // Precompute chef disk levels & full-upside 席丰陨 cap hint (wild slot + 强化玉 on 2+ green chefs)
     let mut disk_lv = vec![0i16; n];
     let mut x_hint_bon = vec![0i32; n];
     let mut has_outgoing = vec![false; n];
@@ -796,7 +937,6 @@ pub fn scan_triples_wide_range(
         chef_eff_naked.push(EffectiveChefTech::from(ch, &ch.naked_se));
     }
 
-    // 1. Select Top-128 contest recipes using full proxy price (disk + condiment + 席丰陨 headroom)
     let mut rec_max_tot = vec![0i32; r_cnt];
     let mut rec_scarce = vec![0.0f64; r_cnt];
     let mut rec_abund_tot = vec![0i32; r_cnt];
@@ -904,7 +1044,6 @@ pub fn scan_triples_wide_range(
         }
     }
 
-    // Ensure at least 2 extra top recipes per each of the 6 cooking techniques (SameSkill & tech-aura coverage)
     for t in 0..6u8 {
         let mask = 1u8 << t;
         let mut added_t = 0usize;
@@ -928,7 +1067,7 @@ pub fn scan_triples_wide_range(
 
     let kr = picked_r.len();
     if kr < 9 {
-        return Vec::new();
+        return None;
     }
     let mut top_recs = [TopRecEntry {
         r: 0,
@@ -952,7 +1091,6 @@ pub fn scan_triples_wide_range(
         };
     }
 
-    // 2. Per-chef best representative 3★ equip under wide 128 recipes + wide 席丰陨 cap
     let mut best_eq_idx = vec![usize::MAX; n];
     for i in 0..n {
         if !enable_equip || state.fast_equip_indices.is_empty() {
@@ -1002,95 +1140,90 @@ pub fn scan_triples_wide_range(
         best_eq_idx[i] = b_eq;
     }
 
-    // Helper: compute Top-8 `(ri, sp, est_val)` for 1 chef on 128 packed recipes
-    #[inline(always)]
-    fn top8_for_chef(
-        state: &SolverState,
-        top_recs: &[TopRecEntry; TOP_R_WIDE],
-        kr: usize,
-        c: usize,
-        se: &SkillEffect,
-        d_lv: i16,
-        x_bon: i32,
-        mat_red: &[i8; 47],
-        any_red: bool,
-        steam_boost: bool,
-        out: &mut [(u8, i32, i32); 8],
-    ) -> usize {
+    let mut solo_se = Vec::with_capacity(n);
+    let mut solo_top8 = vec![[(0u8, 0i32, 0i32); 8]; n];
+    let mut solo_len = vec![0usize; n];
+    for i in 0..n {
+        let c = chef_list[i];
         let ch = &state.chefs[c];
-        let recipes = &state.recipes;
-        let mats = &state.materials;
-        let enable_disk = state.cfg.enable_disk_amber;
-        let enable_cond = state.cfg.enable_condiment;
-        let et = EffectiveChefTech::from(ch, se);
-        let mut len = 0usize;
-        let mut min_v = 0i32;
-
-        for ri in 0..kr {
-            let tr = unsafe { top_recs.get_unchecked(ri) };
-            let r = tr.r;
-            let sp0 = cal_full_proxy_single_price_fast(
-                ch,
-                se,
-                &et,
-                recipes,
-                r,
-                recipes.max_limit[r],
-                enable_disk,
-                enable_cond,
-                &state.best_cond_bonus,
-                d_lv,
-            );
-            if sp0 <= 0 {
-                continue;
-            }
-            let sp = if steam_boost && (tr.skill_mask & 32) != 0 {
-                sp0 + (sp0 >> 3) + (sp0 >> 5)
-            } else {
-                sp0
-            };
-            let mut cap = tr.base_cap + x_bon + se.self_max_limit[tr.rarity as usize] as i32;
-            let ml = tr.mat_len as usize;
-            for j in 0..ml {
-                let mid = tr.mat_ids[j] as usize;
-                let mq = if any_red && mat_red[mid] > 0 {
-                    (tr.mat_qtys[j] as i32 - mat_red[mid] as i32).max(1)
-                } else {
-                    tr.mat_qtys[j] as i32
-                };
-                let av = mats[mid] / mq;
-                if av < cap {
-                    cap = av;
-                    if cap == 0 { break; }
-                }
-            }
-            if cap <= 0 {
-                continue;
-            }
-            let v = sp * cap;
-            if len < 8 {
-                let mut pos = len;
-                len += 1;
-                while pos > 0 && v > out[pos - 1].2 {
-                    out[pos] = out[pos - 1];
-                    pos -= 1;
-                }
-                out[pos] = (ri as u8, sp0, v);
-                if len == 8 {
-                    min_v = out[7].2;
-                }
-            } else if v > min_v {
-                let mut pos = 7;
-                while pos > 0 && v > out[pos - 1].2 {
-                    out[pos] = out[pos - 1];
-                    pos -= 1;
-                }
-                out[pos] = (ri as u8, sp0, v);
-                min_v = out[7].2;
-            }
+        let mut se = if enable_equip { ch.naked_se } else { ch.base_se };
+        if ch.self_per_rank_len > 0 {
+            let s = ch.self_per_rank_start as usize;
+            let e = s + ch.self_per_rank_len as usize;
+            for op in &state.aura_ops[s..e] { se.apply_op(op, ch.tag_mask, 3); }
         }
-        len
+        if enable_equip && best_eq_idx[i] != usize::MAX {
+            se = apply_equip_ops(state, &se, ch, best_eq_idx[i]);
+        }
+        let any_self_red = ch.self_mat_red.iter().any(|&v| v > 0);
+        solo_len[i] = top8_for_chef(
+            state, &top_recs, kr, c, &se, disk_lv[i], x_hint_bon[i],
+            &ch.self_mat_red, any_self_red, false, &mut solo_top8[i],
+        );
+        solo_se.push(se);
     }
+
+    Some(ScanCacheCh2 {
+        chef_list: chef_list[..n].to_vec(),
+        kr,
+        top_recs,
+        best_eq_idx,
+        has_outgoing,
+        disk_lv,
+        x_hint_bon,
+        solo_se,
+        solo_top8,
+        solo_len,
+    })
+}
+
+pub fn ensure_scan_cache_ch2(state: &mut SolverState, chef_list: &[usize]) -> bool {
+    let n = chef_list.len();
+    let hit = state
+        .scan_cache_ch2
+        .as_ref()
+        .map_or(false, |c| c.chef_list.as_slice() == &chef_list[..n]);
+    if !hit {
+        state.scan_cache_ch2 = build_scan_cache_ch2(state, &chef_list[..n]);
+    }
+    state.scan_cache_ch2.is_some()
+}
+
+/// Channel-2 Wide & Synergy-Aware Exhaustive C(N, 3) Rescue Scanner (strict-superset companion to `scan_triples_range`).
+/// Uses cached preprocessing from `SolverState::scan_cache_ch2` (100% bit-identical across shards).
+pub fn scan_triples_wide_range(
+    state: &mut SolverState,
+    chef_list: &[usize],
+    start_i0: usize,
+    end_i0: usize,
+    max_out: usize,
+) -> Vec<(i32, usize, usize, usize)> {
+    let n = chef_list.len();
+    let r_cnt = state.recipes.r_count;
+    if n < 3 || r_cnt < 9 || start_i0 >= n || max_out == 0 {
+        return Vec::new();
+    }
+    let end_i0 = end_i0.min(n.saturating_sub(2));
+    if start_i0 >= end_i0 {
+        return Vec::new();
+    }
+    if !ensure_scan_cache_ch2(state, &chef_list[..n]) {
+        return Vec::new();
+    }
+    let cache = state.scan_cache_ch2.as_ref().unwrap();
+    let kr = cache.kr;
+    let top_recs = &cache.top_recs;
+    let best_eq_idx = &cache.best_eq_idx;
+    let has_outgoing = &cache.has_outgoing;
+    let disk_lv = &cache.disk_lv;
+    let x_hint_bon = &cache.x_hint_bon;
+    let solo_se = &cache.solo_se;
+    let solo_top8 = &cache.solo_top8;
+    let solo_len = &cache.solo_len;
+
+    let mats = &state.materials;
+    let enable_equip = state.cfg.enable_equip;
+    let enable_full_auras = state.cfg.enable_full_auras;
 
     // Fast greedy 9-dish material-aware score from 3 chefs' Top-8 lists (u128 bitmask over 128 recipes)
     #[inline(always)]
@@ -1207,29 +1340,6 @@ pub fn scan_triples_wide_range(
             min_keep = best_heap[max_out - 1].0;
         }
     };
-
-    let mut solo_se = Vec::with_capacity(n);
-    let mut solo_top8 = vec![[(0u8, 0i32, 0i32); 8]; n];
-    let mut solo_len = vec![0usize; n];
-    for i in 0..n {
-        let c = chef_list[i];
-        let ch = &state.chefs[c];
-        let mut se = if enable_equip { ch.naked_se } else { ch.base_se };
-        if ch.self_per_rank_len > 0 {
-            let s = ch.self_per_rank_start as usize;
-            let e = s + ch.self_per_rank_len as usize;
-            for op in &state.aura_ops[s..e] { se.apply_op(op, ch.tag_mask, 3); }
-        }
-        if enable_equip && best_eq_idx[i] != usize::MAX {
-            se = apply_equip_ops(state, &se, ch, best_eq_idx[i]);
-        }
-        let any_self_red = ch.self_mat_red.iter().any(|&v| v > 0);
-        solo_len[i] = top8_for_chef(
-            state, &top_recs, kr, c, &se, disk_lv[i], x_hint_bon[i],
-            &ch.self_mat_red, any_self_red, false, &mut solo_top8[i],
-        );
-        solo_se.push(se);
-    }
 
     for i0 in start_i0..end_i0 {
         let c0 = chef_list[i0];
@@ -1463,4 +1573,336 @@ pub fn scan_triples_wide_range(
     }
     best_heap.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     best_heap
+}
+
+#[inline(always)]
+fn f64_to_df_bits(x: f64) -> (u32, u32) {
+    let hi = x as f32;
+    let lo = (x - (hi as f64)) as f32;
+    (hi.to_bits(), lo.to_bits())
+}
+
+#[inline(always)]
+fn push_u32(out: &mut Vec<u32>, v: u32) {
+    out.push(v);
+}
+
+#[inline(always)]
+fn push_i32(out: &mut Vec<u32>, v: i32) {
+    out.push(v as u32);
+}
+
+#[inline(always)]
+fn push_df(out: &mut Vec<u32>, x: f64) {
+    let (hi, lo) = f64_to_df_bits(x);
+    out.push(hi);
+    out.push(lo);
+}
+
+#[inline(always)]
+fn push_mat_red_48(out: &mut Vec<u32>, arr: &[i8; 47]) {
+    for g in 0..12 {
+        let mut word = 0u32;
+        for b in 0..4 {
+            let idx = g * 4 + b;
+            let val = if idx < 47 { (arr[idx] as u8) as u32 } else { 0u32 };
+            word |= val << (b * 8);
+        }
+        out.push(word);
+    }
+}
+
+/// Export bit-exact, 4-byte-aligned GPU buffers for Stage 2 Channel 1 (`channel == 0`, TOP_R=64, top6)
+/// or Channel 2 (`channel == 1`, TOP_R=128, top8), sharing the exact cached `ScanCacheCh1/Ch2` tables!
+pub fn export_scan_gpu_payload(
+    state: &mut SolverState,
+    channel: u32,
+    chef_list: &[usize],
+) -> Vec<u32> {
+    let n = chef_list.len();
+    if n < 3 || state.recipes.r_count < 9 {
+        return Vec::new();
+    }
+    let is_wide = channel != 0;
+    if is_wide {
+        if !ensure_scan_cache_ch2(state, &chef_list[..n]) {
+            return Vec::new();
+        }
+    } else {
+        if !ensure_scan_cache_ch1(state, &chef_list[..n]) {
+            return Vec::new();
+        }
+    }
+
+    let (kr, top_k, top_recs_slice, has_outgoing, disk_lv, x_hint_bon, solo_se, solo_len): (
+        usize,
+        usize,
+        &[TopRecEntry],
+        &[bool],
+        &[i16],
+        &[i32],
+        &[SkillEffect],
+        &[usize],
+    ) = if is_wide {
+        let c = state.scan_cache_ch2.as_ref().unwrap();
+        (
+            c.kr,
+            8,
+            &c.top_recs[..c.kr],
+            &c.has_outgoing,
+            &c.disk_lv,
+            &c.x_hint_bon,
+            &c.solo_se,
+            &c.solo_len,
+        )
+    } else {
+        let c = state.scan_cache_ch1.as_ref().unwrap();
+        (
+            c.kr,
+            6,
+            &c.top_recs[..c.kr],
+            &c.has_outgoing,
+            &c.disk_lv,
+            &c.x_hint_bon,
+            &c.solo_se,
+            &c.solo_len,
+        )
+    };
+
+    let recipes = &state.recipes;
+    let enable_disk = state.cfg.enable_disk_amber;
+    let enable_cond = state.cfg.enable_condiment;
+    let enable_full_auras = state.cfg.enable_full_auras;
+    let flags: u32 = (if enable_disk { 1 } else { 0 })
+        | (if enable_cond { 2 } else { 0 })
+        | (if enable_full_auras { 4 } else { 0 });
+
+    let mut out: Vec<u32> = Vec::with_capacity(96 * 1024);
+    // Reserve 16-u32 header
+    for _ in 0..16 {
+        out.push(0);
+    }
+
+    // 1. Materials (48 i32s)
+    let materials_off = (out.len() * 4) as u32;
+    for m in 0..47 {
+        push_i32(&mut out, state.materials[m]);
+    }
+    push_i32(&mut out, 0);
+
+    // 2. Recipes (kr * 32 u32s)
+    let recipes_off = (out.len() * 4) as u32;
+    for ri in 0..kr {
+        let tr = &top_recs_slice[ri];
+        let r = tr.r;
+        let r_tech = recipes.tech[r];
+        for a in 0..6 {
+            push_i32(&mut out, r_tech[a]);
+        }
+        let meta = (tr.skill_mask as u32)
+            | ((tr.rarity as u32) << 8)
+            | ((recipes.flavor_idx[r] as u32) << 16)
+            | ((recipes.tag_mask[r] as u32) << 24);
+        push_u32(&mut out, meta);
+        push_i32(&mut out, tr.base_cap);
+        push_i32(&mut out, recipes.max_limit[r]);
+        push_u32(&mut out, tr.mat_len as u32);
+        for j in 0..6 {
+            push_u32(&mut out, tr.mat_ids[j] as u32);
+        }
+        for j in 0..6 {
+            push_i32(&mut out, tr.mat_qtys[j] as i32);
+        }
+        push_df(&mut out, recipes.price[r]);
+        let rar = tr.rarity as usize;
+        push_df(&mut out, recipes.base_plus_reward[r] + recipes.use_all_by_rarity[rar]);
+        let cb = if enable_cond && !state.best_cond_bonus.is_empty() {
+            state.best_cond_bonus[r]
+        } else {
+            0.0
+        };
+        push_df(&mut out, cb);
+        for _ in 0..4 {
+            push_u32(&mut out, 0);
+        }
+    }
+
+    // Collect unique disk_lv values so GPU can look up exact 64-bit IEEE-754 `extra = approx_post_mult(...)`
+    let mut unique_dlvs: Vec<i16> = Vec::new();
+    let mut chef_dlv_idx = vec![0u32; n];
+    for i in 0..n {
+        let dlv = disk_lv[i];
+        let pos = match unique_dlvs.iter().position(|&v| v == dlv) {
+            Some(p) => p,
+            None => {
+                unique_dlvs.push(dlv);
+                unique_dlvs.len() - 1
+            }
+        };
+        chef_dlv_idx[i] = pos as u32;
+    }
+
+    // 3. Chefs (n * 40 u32s)
+    let chefs_off = (out.len() * 4) as u32;
+    for i in 0..n {
+        let c = chef_list[i];
+        let ch = &state.chefs[c];
+        push_u32(&mut out, c as u32);
+        for a in 0..6 {
+            push_df(&mut out, ch.tech[a]);
+        }
+        push_u32(&mut out, ch.tag_mask as u32);
+        push_u32(&mut out, (ch.tag_mask >> 32) as u32);
+        push_df(&mut out, ch.sex_add);
+        push_i32(&mut out, disk_lv[i] as i32);
+        push_i32(&mut out, x_hint_bon[i]);
+        let cflags: u32 = (if has_outgoing[i] { 1 } else { 0 })
+            | (if ch.has_mat_red { 2 } else { 0 })
+            | (if ch.next_len > 0 { 4 } else { 0 })
+            | (if ch.per_skill_len > 0 { 8 } else { 0 });
+        push_u32(&mut out, cflags);
+        push_u32(&mut out, solo_len[i] as u32);
+        push_u32(&mut out, ch.partial_start);
+        push_u32(&mut out, ch.partial_len as u32);
+        push_u32(&mut out, ch.next_start);
+        push_u32(&mut out, ch.next_len as u32);
+        push_u32(&mut out, ch.partial_per_rank_start);
+        push_u32(&mut out, ch.partial_per_rank_len as u32);
+        push_u32(&mut out, ch.same_skill_start);
+        push_u32(&mut out, ch.same_skill_len as u32);
+        push_u32(&mut out, ch.per_skill_start);
+        push_u32(&mut out, ch.per_skill_len as u32);
+        let disk_amber_extra = if enable_disk {
+            0.03 * (3.0 + 3.0 * ((disk_lv[i] - 1) as f64)) * 3.0
+        } else {
+            0.0
+        };
+        push_df(&mut out, disk_amber_extra);
+        for r in 0..6 {
+            push_i32(&mut out, solo_se[i].self_max_limit[r] as i32);
+        }
+        push_u32(&mut out, chef_dlv_idx[i]);
+    }
+
+    // 4. Solo Top (n * top_k * 2 u32s)
+    let solo_top_off = (out.len() * 4) as u32;
+    if is_wide {
+        let st8 = &state.scan_cache_ch2.as_ref().unwrap().solo_top8;
+        for i in 0..n {
+            for j in 0..8 {
+                push_u32(&mut out, st8[i][j].0 as u32);
+                push_i32(&mut out, st8[i][j].1);
+            }
+        }
+    } else {
+        let st6 = &state.scan_cache_ch1.as_ref().unwrap().solo_top6;
+        for i in 0..n {
+            for j in 0..6 {
+                push_u32(&mut out, st6[i][j].0 as u32);
+                push_i32(&mut out, st6[i][j].1);
+            }
+        }
+    }
+
+    // 5. Solo SE (n * 196 u32s)
+    let solo_se_off = (out.len() * 4) as u32;
+    for i in 0..n {
+        let se = &solo_se[i];
+        for a in 0..6 { push_df(&mut out, se.tech_add[a]); }
+        for a in 0..6 { push_df(&mut out, se.tech_pct[a]); }
+        for a in 0..6 { push_df(&mut out, se.use_tech[a]); }
+        for a in 0..6 { push_df(&mut out, se.use_flavor[a]); }
+        for a in 0..4 { push_df(&mut out, se.use_tag[a]); }
+        push_df(&mut out, se.base_price);
+        push_df(&mut out, se.base_price_abs);
+        for a in 0..6 { push_df(&mut out, se.base_tech[a]); }
+        for a in 0..6 { push_df(&mut out, se.base_flavor[a]); }
+        for a in 0..4 { push_df(&mut out, se.base_tag[a]); }
+        for r in 0..6 { push_df(&mut out, se.rarity[r]); }
+        for r in 0..6 { push_df(&mut out, se.base_rarity[r]); }
+        for r in 0..6 { push_df(&mut out, se.base_rarity_abs[r]); }
+        for r in 0..6 { push_df(&mut out, se.excess_rank[r]); }
+        for r in 0..6 { push_df(&mut out, se.base_excess_rank[r]); }
+        for r in 0..6 { push_i32(&mut out, se.self_max_limit[r] as i32); }
+        let lens_pack = (se.excess_num_len as u32)
+            | ((se.fewer_num_len as u32) << 8)
+            | ((se.base_fewer_num_len as u32) << 16);
+        push_u32(&mut out, lens_pack);
+        push_u32(&mut out, 0);
+        for j in 0..4 {
+            push_i32(&mut out, se.excess_num[j].0 as i32);
+            push_df(&mut out, se.excess_num[j].1);
+        }
+        for j in 0..4 {
+            push_i32(&mut out, se.fewer_num[j].0 as i32);
+            push_df(&mut out, se.fewer_num[j].1);
+        }
+        for j in 0..4 {
+            push_i32(&mut out, se.base_fewer_num[j].0 as i32);
+            push_df(&mut out, se.base_fewer_num[j].1);
+        }
+    }
+
+    // 6. Mat Red (n * 24 u32s)
+    let mat_red_off = (out.len() * 4) as u32;
+    for i in 0..n {
+        let ch = &state.chefs[chef_list[i]];
+        push_mat_red_48(&mut out, &ch.self_mat_red);
+        push_mat_red_48(&mut out, &ch.partial_mat_red);
+    }
+
+    // 7. Aura Ops (aura_ops.len() * 6 u32s)
+    let aura_ops_off = (out.len() * 4) as u32;
+    let op_cnt = state.aura_ops.len();
+    for op in &state.aura_ops {
+        let k_pack = (op.kind as u32)
+            | ((op.is_pct as u32) << 8)
+            | ((op.cond_val as u32) << 16);
+        push_u32(&mut out, k_pack);
+        push_i32(&mut out, op.param as i32);
+        push_u32(&mut out, op.tag_mask as u32);
+        push_u32(&mut out, (op.tag_mask >> 32) as u32);
+        push_df(&mut out, op.raw_val);
+    }
+
+    // 8. Exact IEEE-754 f64 `approx_post_mult` bits for every (dlv_idx, ri, ratio in 0..6)
+    let extra_f64_off = (out.len() * 4) as u32;
+    for &dlv in &unique_dlvs {
+        for ri in 0..kr {
+            let r = top_recs_slice[ri].r;
+            for ratio in 0..6usize {
+                let ex = crate::price::approx_post_mult(
+                    enable_disk,
+                    enable_cond,
+                    &state.best_cond_bonus,
+                    r,
+                    ratio,
+                    dlv,
+                );
+                let bits = ex.to_bits();
+                push_u32(&mut out, bits as u32);
+                push_u32(&mut out, (bits >> 32) as u32);
+            }
+        }
+    }
+
+    let total_bytes = (out.len() * 4) as u32;
+    out[0] = 0x47505532; // "GPU2"
+    out[1] = if is_wide { 1 } else { 0 };
+    out[2] = n as u32;
+    out[3] = kr as u32;
+    out[4] = top_k as u32;
+    out[5] = flags;
+    out[6] = op_cnt as u32;
+    out[7] = materials_off;
+    out[8] = recipes_off;
+    out[9] = chefs_off;
+    out[10] = solo_top_off;
+    out[11] = solo_se_off;
+    out[12] = mat_red_off;
+    out[13] = aura_ops_off;
+    out[14] = total_bytes;
+    out[15] = extra_f64_off;
+
+    out
 }
