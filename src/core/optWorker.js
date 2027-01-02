@@ -163,6 +163,76 @@ self.onmessage = async (event) => {
       return;
     }
 
+    if (type === 'exportGpuStaticTables') {
+      const buf = wasmBridge ? wasmBridge.exportGpuStaticTables() : null;
+      const transfer = buf ? [buf] : [];
+      self.postMessage({ type: 'gpuStaticTablesDone', reqId, buffer: buf }, transfer);
+      return;
+    }
+
+    if (type === 'evalDeepPhase1') {
+      const t = msg.task;
+      const res = wasmBridge ? wasmBridge.evalTeamDeepPhase1(t.team, t.rec9) : null;
+      let headBuf = null;
+      let upgBuf = null;
+      const transfer = [];
+      if (res && !res.fallback && msg.exportGpuEquip) {
+        if (res.head) {
+          headBuf = wasmBridge.exportEquipDiskGpuItems(res.head);
+          if (headBuf) transfer.push(headBuf);
+        }
+        if (res.upg) {
+          upgBuf = wasmBridge.exportEquipDiskGpuItems(res.upg);
+          if (upgBuf) transfer.push(upgBuf);
+        }
+      }
+      self.postMessage({ type: 'deepPhase1Done', reqId, res, headBuf, upgBuf }, transfer);
+      return;
+    }
+
+    if (type === 'evalDeepPolishWl') {
+      const results = [];
+      const items = msg.items || [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        let best = wasmBridge.evalTeamDeepPolishWl(it.head, false, it.headWl);
+        if (it.upg) {
+          const uPol = wasmBridge.evalTeamDeepPolishWl(it.upg, true, it.upgWl);
+          if (uPol && (!best || uPol.grandTotal > best.grandTotal)) best = uPol;
+        }
+        if (best) results.push(best);
+      }
+      self.postMessage({ type: 'deepPolishDone', reqId, results });
+      return;
+    }
+
+    if (type === 'evalUltraPrep') {
+      const t = msg.task;
+      const ev = wasmBridge ? wasmBridge.evalTeamUltra(t.team, t.rec9, true) : null;
+      let candBuf = null;
+      const transfer = [];
+      if (ev && msg.exportGpu2Opt) {
+        candBuf = wasmBridge.exportUltra2OptGpuCands(ev, msg.teamSlotIdx >>> 0);
+        if (candBuf) transfer.push(candBuf);
+      }
+      self.postMessage({ type: 'ultraPrepDone', reqId, ev, candBuf }, transfer);
+      return;
+    }
+
+    if (type === 'exportUltra2OptCands') {
+      const candBuf = wasmBridge ? wasmBridge.exportUltra2OptGpuCands(msg.ev, msg.teamSlotIdx >>> 0) : null;
+      const transfer = candBuf ? [candBuf] : [];
+      self.postMessage({ type: 'ultra2OptCandsDone', reqId, candBuf }, transfer);
+      return;
+    }
+
+    if (type === 'applyUltra2OptSurvivors') {
+      const survU32 = msg.survBuf ? new Uint32Array(msg.survBuf) : null;
+      const ev = wasmBridge ? wasmBridge.applyUltra2OptGpuSurvivors(msg.ev, survU32) : msg.ev;
+      self.postMessage({ type: 'ultra2OptDone', reqId, ev });
+      return;
+    }
+
     if (type === 'evalBatch') {
       const emitBatchProg = (done, total, localBest) => {
         self.postMessage({

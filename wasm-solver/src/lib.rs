@@ -389,6 +389,18 @@ pub extern "C" fn eval_team_ultra(
     recs9_ptr: *const u16,
     out_ptr: *mut i32,
 ) -> i32 {
+    eval_team_ultra_ex(c0, c1, c2, recs9_ptr, 0, out_ptr)
+}
+
+#[no_mangle]
+pub extern "C" fn eval_team_ultra_ex(
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    recs9_ptr: *const u16,
+    skip_exact_2opt: i32,
+    out_ptr: *mut i32,
+) -> i32 {
     let st = match unsafe { state_mut() } {
         Some(s) => s,
         None => return -1,
@@ -398,7 +410,364 @@ pub extern "C" fn eval_team_ultra(
     for i in 0..9 {
         rec9[i] = r9_raw[i] as usize;
     }
-    let ev = match ultra::optimize_team_ultra(st, c0 as usize, c1 as usize, c2 as usize, rec9) {
+    let ev = match ultra::optimize_team_ultra_ex(st, c0 as usize, c1 as usize, c2 as usize, rec9, skip_exact_2opt != 0) {
+        Some(e) => e,
+        None => return 0,
+    };
+    write_full_eval_out(&ev, out_ptr);
+    1
+}
+
+/// Stage 4 Phase 1 (skips Step 7 exact polish so WebGPU can batch-screen 462 equips across all 360+ teams!).
+/// Writes `best_ev` into `out_ptr` (128 i32s) and optionally distinct `upg_ev` into `out_ptr2` if non-null.
+/// Returns bitmask: bit0 = best_head_ok, bit1 = distinct_upg_ok.
+#[no_mangle]
+pub extern "C" fn eval_team_deep_phase1(
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    recs9_ptr: *const u16,
+    out_ptr1: *mut i32,
+    out_ptr2: *mut i32,
+) -> i32 {
+    let st = match unsafe { state_mut() } {
+        Some(s) => s,
+        None => return -1,
+    };
+    let r9_raw = unsafe { slice::from_raw_parts(recs9_ptr, 9) };
+    let mut rec9 = [0usize; 9];
+    for i in 0..9 {
+        rec9[i] = r9_raw[i] as usize;
+    }
+    let (mut best_head_ev, mut best_upg_ev) =
+        stage2::evaluate_full_team_pair(st, c0 as usize, c1 as usize, c2 as usize, rec9, false, false);
+    let t0 = c0 as usize;
+    let t1 = c1 as usize;
+    let t2 = c2 as usize;
+    let has_next_0 = st.chefs[t0].next_len > 0;
+    let has_next_1 = st.chefs[t1].next_len > 0;
+    let has_next_2 = st.chefs[t2].next_len > 0;
+    if has_next_0 || has_next_1 || has_next_2 {
+        let perms = [[t0, t2, t1], [t1, t0, t2], [t1, t2, t0], [t2, t0, t1], [t2, t1, t0]];
+        let cnt_next = (has_next_0 as u8) + (has_next_1 as u8) + (has_next_2 as u8);
+        for p in &perms {
+            if cnt_next == 1 && st.chefs[p[2]].next_len > 0 { continue; }
+            let (cand_h, cand_u) = stage2::evaluate_full_team_pair(st, p[0], p[1], p[2], rec9, false, false);
+            if let Some(ch) = cand_h {
+                if best_head_ev.as_ref().map_or(true, |b| ch.grand_total > b.grand_total) { best_head_ev = Some(ch); }
+            }
+            if let Some(cu) = cand_u {
+                if best_upg_ev.as_ref().map_or(true, |b| cu.grand_total > b.grand_total) { best_upg_ev = Some(cu); }
+            }
+        }
+    } else if st.cfg.deep_search_mode {
+        let (cand_h, cand_u) = stage2::evaluate_full_team_pair(st, t2, t1, t0, rec9, false, false);
+        if let Some(ch) = cand_h {
+            if best_head_ev.as_ref().map_or(true, |b| ch.grand_total > b.grand_total) { best_head_ev = Some(ch); }
+        }
+        if let Some(cu) = cand_u {
+            if best_upg_ev.as_ref().map_or(true, |b| cu.grand_total > b.grand_total) { best_upg_ev = Some(cu); }
+        }
+    }
+
+    let same_winner = match (&best_head_ev, &best_upg_ev) {
+        (Some(h), Some(u)) => h.team == u.team && h.rec9 == u.rec9 && h.grand_total == u.grand_total,
+        _ => false,
+    };
+    let mut mask = 0i32;
+    if let Some(ref h) = best_head_ev {
+        write_full_eval_out(h, out_ptr1);
+        mask |= 1;
+    }
+    if !same_winner && !out_ptr2.is_null() {
+        if let Some(ref u) = best_upg_ev {
+            write_full_eval_out(u, out_ptr2);
+            mask |= 2;
+        }
+    }
+    mask
+}
+
+/// Stage 4 Phase 2: Run Step 7 Exact Polish using GPU-screened equip whitelist per chef (100% zero-loss!).
+/// `wl_ptr` layout: [len0, len1, len2, ...ids0, ...ids1, ...ids2] (i32s). Pass null/0 for full CPU scan.
+#[no_mangle]
+pub extern "C" fn eval_team_deep_polish_wl(
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    recs9_ptr: *const u16,
+    is_upgraded: i32,
+    wl_ptr: *const i32,
+    wl_total_len: u32,
+    out_ptr: *mut i32,
+) -> i32 {
+    let st = match unsafe { state_mut() } {
+        Some(s) => s,
+        None => return -1,
+    };
+    let r9_raw = unsafe { slice::from_raw_parts(recs9_ptr, 9) };
+    let mut rec9 = [0usize; 9];
+    for i in 0..9 {
+        rec9[i] = r9_raw[i] as usize;
+    }
+    let wl_opt: Option<[Vec<i32>; 3]> = if !wl_ptr.is_null() && wl_total_len >= 3 {
+        let raw = unsafe { slice::from_raw_parts(wl_ptr, wl_total_len as usize) };
+        let l0 = raw[0].max(0) as usize;
+        let l1 = raw[1].max(0) as usize;
+        let l2 = raw[2].max(0) as usize;
+        if 3 + l0 + l1 + l2 <= raw.len() {
+            Some([
+                raw[3..3 + l0].to_vec(),
+                raw[3 + l0..3 + l0 + l1].to_vec(),
+                raw[3 + l0 + l1..3 + l0 + l1 + l2].to_vec(),
+            ])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ev = match stage2::evaluate_full_team_polish_wl(
+        st,
+        c0 as usize,
+        c1 as usize,
+        c2 as usize,
+        rec9,
+        is_upgraded != 0,
+        wl_opt.as_ref(),
+    ) {
+        Some(e) => e,
+        None => return 0,
+    };
+    write_full_eval_out(&ev, out_ptr);
+    1
+}
+
+/// Export static GPU lookup tables once per rule:
+///   [0] = r_cnt
+///   [1] = n_price_ambers
+///   [2..50] = mats[0..48] (i32 bits)
+///   then rec_tbl (r_cnt * 16 u32s)
+///   then price_ambers (n_price_ambers * 16 u32s)
+#[no_mangle]
+pub extern "C" fn export_gpu_static_tables(out_len_ptr: *mut u32) -> *mut u8 {
+    let st = match unsafe { state_ref() } {
+        Some(s) => s,
+        None => return std::ptr::null_mut(),
+    };
+    let r_cnt = st.recipes.r_count;
+    let mut pa_words: Vec<u32> = Vec::new();
+    let mut n_pa = 0u32;
+    for col in 1..=3usize {
+        for amb in &st.price_ambers[col] {
+            pa_words.push(col as u32);
+            pa_words.push((amb.eff_cnt as u32).min(4));
+            pa_words.push((amb.amp as f32).to_bits());
+            pa_words.push(0);
+            for e in 0..4 {
+                if e < amb.eff_cnt as usize {
+                    pa_words.push(amb.eff_kind[e] as u32);
+                    pa_words.push(amb.eff_mask[e] as u32);
+                    pa_words.push((amb.eff_val[e] as f32).to_bits());
+                } else {
+                    pa_words.push(0);
+                    pa_words.push(0);
+                    pa_words.push(0);
+                }
+            }
+            n_pa += 1;
+        }
+    }
+    let mut words = Vec::with_capacity(50 + r_cnt * 16 + pa_words.len());
+    words.push(r_cnt as u32);
+    words.push(n_pa);
+    for m in 0..48 {
+        let v = if m < 47 { st.materials[m] } else { 0 };
+        words.push(v as u32);
+    }
+    for r in 0..r_cnt {
+        let ml = st.recipes.mat_len[r] as usize;
+        words.push(ml as u32);
+        words.push(st.recipes.base_cap[r] as u32);
+        for j in 0..6 {
+            words.push(if j < ml { st.recipes.mat_ids[r][j] as u32 } else { 0 });
+        }
+        for j in 0..6 {
+            words.push(if j < ml { st.recipes.mat_qtys[r][j] as u32 } else { 0 });
+        }
+        words.push(0);
+        words.push(0);
+    }
+    words.extend_from_slice(&pa_words);
+
+    let byte_len = words.len() * 4;
+    let mut bytes = Vec::<u8>::with_capacity(byte_len);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let ptr = bytes.as_mut_ptr();
+    std::mem::forget(bytes);
+    if !out_len_ptr.is_null() {
+        unsafe { *out_len_ptr = byte_len as u32; }
+    }
+    ptr
+}
+
+#[no_mangle]
+pub extern "C" fn export_equip_disk_gpu_items(
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    recs9_ptr: *const u16,
+    qty9_ptr: *const i32,
+    eq_ids_ptr: *const i32,
+    ux_ptr: *const i32,
+    usuit_ptr: *const i32,
+    out_len_ptr: *mut u32,
+) -> *mut u8 {
+    let st = match unsafe { state_ref() } {
+        Some(s) => s,
+        None => return std::ptr::null_mut(),
+    };
+    let r9_raw = unsafe { slice::from_raw_parts(recs9_ptr, 9) };
+    let q9_raw = unsafe { slice::from_raw_parts(qty9_ptr, 9) };
+    let eq_raw = unsafe { slice::from_raw_parts(eq_ids_ptr, 3) };
+    let ux_raw = unsafe { slice::from_raw_parts(ux_ptr, 3) };
+    let us_raw = unsafe { slice::from_raw_parts(usuit_ptr, 3) };
+    let mut rec9 = [0usize; 9];
+    let mut qty9 = [0i32; 9];
+    for i in 0..9 {
+        rec9[i] = r9_raw[i] as usize;
+        qty9[i] = q9_raw[i];
+    }
+    let eq_ids = [eq_raw[0], eq_raw[1], eq_raw[2]];
+    let ux = [ux_raw[0] as u8, ux_raw[1] as u8, ux_raw[2] as u8];
+    let usuit = [
+        if us_raw[0] >= 0 { Some(us_raw[0] as u8) } else { None },
+        if us_raw[1] >= 0 { Some(us_raw[1] as u8) } else { None },
+        if us_raw[2] >= 0 { Some(us_raw[2] as u8) } else { None },
+    ];
+    let words = equip_exact::export_equip_disk_gpu_items_for_team(
+        st,
+        [c0 as usize, c1 as usize, c2 as usize],
+        rec9,
+        qty9,
+        eq_ids,
+        ux,
+        usuit,
+    );
+    let byte_len = words.len() * 4;
+    let mut bytes = Vec::<u8>::with_capacity(byte_len);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let ptr = bytes.as_mut_ptr();
+    std::mem::forget(bytes);
+    if !out_len_ptr.is_null() {
+        unsafe { *out_len_ptr = byte_len as u32; }
+    }
+    ptr
+}
+
+#[no_mangle]
+pub extern "C" fn export_ultra_2opt_gpu_cands(
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    recs9_ptr: *const u16,
+    eq_ids_ptr: *const i32,
+    ux_ptr: *const i32,
+    usuit_ptr: *const i32,
+    cur_gt: i32,
+    team_slot_idx: u32,
+    out_len_ptr: *mut u32,
+) -> *mut u8 {
+    let st = match unsafe { state_ref() } {
+        Some(s) => s,
+        None => return std::ptr::null_mut(),
+    };
+    let r9_raw = unsafe { slice::from_raw_parts(recs9_ptr, 9) };
+    let eq_raw = unsafe { slice::from_raw_parts(eq_ids_ptr, 3) };
+    let ux_raw = unsafe { slice::from_raw_parts(ux_ptr, 3) };
+    let us_raw = unsafe { slice::from_raw_parts(usuit_ptr, 3) };
+    let mut rec9 = [0usize; 9];
+    for i in 0..9 { rec9[i] = r9_raw[i] as usize; }
+    let eq_ids = [eq_raw[0], eq_raw[1], eq_raw[2]];
+    let ux = [ux_raw[0] as u8, ux_raw[1] as u8, ux_raw[2] as u8];
+    let usuit = [
+        if us_raw[0] >= 0 { Some(us_raw[0] as u8) } else { None },
+        if us_raw[1] >= 0 { Some(us_raw[1] as u8) } else { None },
+        if us_raw[2] >= 0 { Some(us_raw[2] as u8) } else { None },
+    ];
+    let words = ultra::export_ultra_2opt_gpu_cands(
+        st,
+        [c0 as usize, c1 as usize, c2 as usize],
+        rec9,
+        eq_ids,
+        ux,
+        usuit,
+        cur_gt,
+        team_slot_idx,
+    );
+    let byte_len = words.len() * 4;
+    let mut bytes = Vec::<u8>::with_capacity(byte_len);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let ptr = bytes.as_mut_ptr();
+    std::mem::forget(bytes);
+    if !out_len_ptr.is_null() {
+        unsafe { *out_len_ptr = byte_len as u32; }
+    }
+    ptr
+}
+
+#[no_mangle]
+pub extern "C" fn apply_ultra_2opt_gpu_survivors(
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    recs9_ptr: *const u16,
+    eq_ids_ptr: *const i32,
+    ux_ptr: *const i32,
+    usuit_ptr: *const i32,
+    surv_ptr: *const u32,
+    surv_cnt: u32,
+    out_ptr: *mut i32,
+) -> i32 {
+    let st = match unsafe { state_mut() } {
+        Some(s) => s,
+        None => return -1,
+    };
+    let r9_raw = unsafe { slice::from_raw_parts(recs9_ptr, 9) };
+    let eq_raw = unsafe { slice::from_raw_parts(eq_ids_ptr, 3) };
+    let ux_raw = unsafe { slice::from_raw_parts(ux_ptr, 3) };
+    let us_raw = unsafe { slice::from_raw_parts(usuit_ptr, 3) };
+    let mut rec9 = [0usize; 9];
+    for i in 0..9 { rec9[i] = r9_raw[i] as usize; }
+    let eq_ids = [eq_raw[0], eq_raw[1], eq_raw[2]];
+    let ux = [ux_raw[0] as u8, ux_raw[1] as u8, ux_raw[2] as u8];
+    let usuit = [
+        if us_raw[0] >= 0 { Some(us_raw[0] as u8) } else { None },
+        if us_raw[1] >= 0 { Some(us_raw[1] as u8) } else { None },
+        if us_raw[2] >= 0 { Some(us_raw[2] as u8) } else { None },
+    ];
+    let mut moves = Vec::with_capacity(surv_cnt as usize);
+    if !surv_ptr.is_null() && surv_cnt > 0 {
+        let raw = unsafe { slice::from_raw_parts(surv_ptr, (surv_cnt as usize) * 4) };
+        for i in 0..(surv_cnt as usize) {
+            moves.push((raw[i * 4] as usize, raw[i * 4 + 1] as usize, raw[i * 4 + 2] as usize, raw[i * 4 + 3] as usize));
+        }
+    }
+    let ev = match ultra::apply_ultra_2opt_gpu_survivors(
+        st,
+        [c0 as usize, c1 as usize, c2 as usize],
+        rec9,
+        eq_ids,
+        ux,
+        usuit,
+        &moves,
+    ) {
         Some(e) => e,
         None => return 0,
     };
@@ -580,5 +949,12 @@ fn write_full_eval_out(ev: &stage2::FullTeamEval, out_ptr: *mut i32) {
                 out[base + 13 + d] = dr.dish_totals3[d];
             }
         }
+    }
+    for k in 0..3 {
+        out[100 + k] = ev.used_x[k] as i32;
+        out[103 + k] = match ev.used_suit[k] {
+            Some(s) => s as i32,
+            None => -1,
+        };
     }
 }

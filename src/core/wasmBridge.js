@@ -702,15 +702,190 @@ export class WasmSolverBridge {
     for (let i = 0; i < 9; i++) rIn[i] = rec9[i];
     const ok = this.ex.eval_team_deep(team[0], team[1], team[2], this._deepRecPtr, this._deepOutPtr);
     if (ok !== 1) return null;
-    return this._decodeFullTeamOut();
+    return this._decodeFullTeamOut(this._deepOutPtr);
   }
 
-  evalTeamUltra(team, rec9) {
+  evalTeamDeepPhase1(team, rec9) {
+    if (!this.ex.eval_team_deep_phase1) {
+      const r = this.evalTeamDeep(team, rec9);
+      return r ? { head: r, upg: null, fallback: true } : null;
+    }
     const rIn = new Uint16Array(this.ex.memory.buffer, this._deepRecPtr, 9);
     for (let i = 0; i < 9; i++) rIn[i] = rec9[i];
-    const ok = this.ex.eval_team_ultra(team[0], team[1], team[2], this._deepRecPtr, this._deepOutPtr);
+    const out2Ptr = this.ex.wasm_alloc(128 * 4);
+    try {
+      const mask = this.ex.eval_team_deep_phase1(team[0], team[1], team[2], this._deepRecPtr, this._deepOutPtr, out2Ptr);
+      if (mask <= 0) return null;
+      const head = (mask & 1) ? this._decodeFullTeamOut(this._deepOutPtr) : null;
+      const upg = (mask & 2) ? this._decodeFullTeamOut(out2Ptr) : null;
+      return { head, upg, fallback: false };
+    } finally {
+      this.ex.wasm_free(out2Ptr, 128 * 4);
+    }
+  }
+
+  evalTeamDeepPolishWl(ev, isUpgraded, whitelist3) {
+    if (!this.ex.eval_team_deep_polish_wl) return ev;
+    const rIn = new Uint16Array(this.ex.memory.buffer, this._deepRecPtr, 9);
+    for (let i = 0; i < 9; i++) rIn[i] = ev.rec9[i];
+    let wlPtr = 0;
+    let wlTotal = 0;
+    if (whitelist3 && whitelist3.length === 3) {
+      const l0 = whitelist3[0].length;
+      const l1 = whitelist3[1].length;
+      const l2 = whitelist3[2].length;
+      wlTotal = 3 + l0 + l1 + l2;
+      wlPtr = this.ex.wasm_alloc(wlTotal * 4);
+      const arr = new Int32Array(this.ex.memory.buffer, wlPtr, wlTotal);
+      arr[0] = l0; arr[1] = l1; arr[2] = l2;
+      let off = 3;
+      for (let i = 0; i < l0; i++) arr[off++] = whitelist3[0][i];
+      for (let i = 0; i < l1; i++) arr[off++] = whitelist3[1][i];
+      for (let i = 0; i < l2; i++) arr[off++] = whitelist3[2][i];
+    }
+    try {
+      const ok = this.ex.eval_team_deep_polish_wl(
+        ev.team[0], ev.team[1], ev.team[2],
+        this._deepRecPtr, isUpgraded ? 1 : 0,
+        wlPtr, wlTotal, this._deepOutPtr,
+      );
+      if (ok !== 1) return ev;
+      const polished = this._decodeFullTeamOut(this._deepOutPtr);
+      return polished && polished.grandTotal > ev.grandTotal ? polished : ev;
+    } finally {
+      if (wlPtr) this.ex.wasm_free(wlPtr, wlTotal * 4);
+    }
+  }
+
+  evalTeamUltra(team, rec9, skipExact2Opt = false) {
+    const rIn = new Uint16Array(this.ex.memory.buffer, this._deepRecPtr, 9);
+    for (let i = 0; i < 9; i++) rIn[i] = rec9[i];
+    const ok = (skipExact2Opt && this.ex.eval_team_ultra_ex)
+      ? this.ex.eval_team_ultra_ex(team[0], team[1], team[2], this._deepRecPtr, 1, this._deepOutPtr)
+      : this.ex.eval_team_ultra(team[0], team[1], team[2], this._deepRecPtr, this._deepOutPtr);
     if (ok !== 1) return null;
-    return this._decodeFullTeamOut();
+    return this._decodeFullTeamOut(this._deepOutPtr);
+  }
+
+  exportGpuStaticTables() {
+    if (!this.ex.export_gpu_static_tables) return null;
+    const lenPtr = this.ex.wasm_alloc(4);
+    let bufPtr = 0;
+    let byteLen = 0;
+    try {
+      bufPtr = this.ex.export_gpu_static_tables(lenPtr);
+      byteLen = new Uint32Array(this.ex.memory.buffer, lenPtr, 1)[0];
+      if (!bufPtr || byteLen < 200) return null;
+      const copy = new Uint8Array(byteLen);
+      copy.set(new Uint8Array(this.ex.memory.buffer, bufPtr, byteLen));
+      return copy.buffer;
+    } finally {
+      if (bufPtr && byteLen) this.ex.wasm_free(bufPtr, byteLen);
+      this.ex.wasm_free(lenPtr, 4);
+    }
+  }
+
+  exportEquipDiskGpuItems(ev) {
+    if (!this.ex.export_equip_disk_gpu_items || !ev) return null;
+    const rPtr = this.ex.wasm_alloc(9 * 2);
+    const qPtr = this.ex.wasm_alloc(9 * 4);
+    const eqPtr = this.ex.wasm_alloc(3 * 4);
+    const uxPtr = this.ex.wasm_alloc(3 * 4);
+    const usPtr = this.ex.wasm_alloc(3 * 4);
+    const lenPtr = this.ex.wasm_alloc(4);
+    let bufPtr = 0;
+    let byteLen = 0;
+    try {
+      const rArr = new Uint16Array(this.ex.memory.buffer, rPtr, 9);
+      const qArr = new Int32Array(this.ex.memory.buffer, qPtr, 9);
+      for (let i = 0; i < 9; i++) { rArr[i] = ev.rec9[i]; qArr[i] = ev.qty9[i]; }
+      new Int32Array(this.ex.memory.buffer, eqPtr, 3).set(ev.equipIds);
+      new Int32Array(this.ex.memory.buffer, uxPtr, 3).set(ev.usedX);
+      new Int32Array(this.ex.memory.buffer, usPtr, 3).set(ev.usedSuit);
+      bufPtr = this.ex.export_equip_disk_gpu_items(
+        ev.team[0], ev.team[1], ev.team[2], rPtr, qPtr, eqPtr, uxPtr, usPtr, lenPtr,
+      );
+      byteLen = new Uint32Array(this.ex.memory.buffer, lenPtr, 1)[0];
+      if (!bufPtr || byteLen < 20) return null;
+      const copy = new Uint8Array(byteLen);
+      copy.set(new Uint8Array(this.ex.memory.buffer, bufPtr, byteLen));
+      return copy.buffer;
+    } finally {
+      if (bufPtr && byteLen) this.ex.wasm_free(bufPtr, byteLen);
+      this.ex.wasm_free(rPtr, 9 * 2);
+      this.ex.wasm_free(qPtr, 9 * 4);
+      this.ex.wasm_free(eqPtr, 3 * 4);
+      this.ex.wasm_free(uxPtr, 3 * 4);
+      this.ex.wasm_free(usPtr, 3 * 4);
+      this.ex.wasm_free(lenPtr, 4);
+    }
+  }
+
+  exportUltra2OptGpuCands(ev, teamSlotIdx) {
+    if (!this.ex.export_ultra_2opt_gpu_cands || !ev) return null;
+    const rPtr = this.ex.wasm_alloc(9 * 2);
+    const eqPtr = this.ex.wasm_alloc(3 * 4);
+    const uxPtr = this.ex.wasm_alloc(3 * 4);
+    const usPtr = this.ex.wasm_alloc(3 * 4);
+    const lenPtr = this.ex.wasm_alloc(4);
+    let bufPtr = 0;
+    let byteLen = 0;
+    try {
+      const rArr = new Uint16Array(this.ex.memory.buffer, rPtr, 9);
+      for (let i = 0; i < 9; i++) rArr[i] = ev.rec9[i];
+      new Int32Array(this.ex.memory.buffer, eqPtr, 3).set(ev.equipIds);
+      new Int32Array(this.ex.memory.buffer, uxPtr, 3).set(ev.usedX);
+      new Int32Array(this.ex.memory.buffer, usPtr, 3).set(ev.usedSuit);
+      bufPtr = this.ex.export_ultra_2opt_gpu_cands(
+        ev.team[0], ev.team[1], ev.team[2],
+        rPtr, eqPtr, uxPtr, usPtr,
+        ev.grandTotal | 0, teamSlotIdx >>> 0, lenPtr,
+      );
+      byteLen = new Uint32Array(this.ex.memory.buffer, lenPtr, 1)[0];
+      if (!bufPtr || byteLen < 38 * 4) return null;
+      const copy = new Uint8Array(byteLen);
+      copy.set(new Uint8Array(this.ex.memory.buffer, bufPtr, byteLen));
+      return copy.buffer;
+    } finally {
+      if (bufPtr && byteLen) this.ex.wasm_free(bufPtr, byteLen);
+      this.ex.wasm_free(rPtr, 9 * 2);
+      this.ex.wasm_free(eqPtr, 3 * 4);
+      this.ex.wasm_free(uxPtr, 3 * 4);
+      this.ex.wasm_free(usPtr, 3 * 4);
+      this.ex.wasm_free(lenPtr, 4);
+    }
+  }
+
+  applyUltra2OptGpuSurvivors(ev, survMovesU32) {
+    if (!this.ex.apply_ultra_2opt_gpu_survivors || !ev) return ev;
+    const survCnt = survMovesU32 ? (survMovesU32.length >>> 2) : 0;
+    if (survCnt === 0) return ev;
+    const rPtr = this.ex.wasm_alloc(9 * 2);
+    const eqPtr = this.ex.wasm_alloc(3 * 4);
+    const uxPtr = this.ex.wasm_alloc(3 * 4);
+    const usPtr = this.ex.wasm_alloc(3 * 4);
+    const sPtr = this.ex.wasm_alloc(survCnt * 4 * 4);
+    try {
+      const rArr = new Uint16Array(this.ex.memory.buffer, rPtr, 9);
+      for (let i = 0; i < 9; i++) rArr[i] = ev.rec9[i];
+      new Int32Array(this.ex.memory.buffer, eqPtr, 3).set(ev.equipIds);
+      new Int32Array(this.ex.memory.buffer, uxPtr, 3).set(ev.usedX);
+      new Int32Array(this.ex.memory.buffer, usPtr, 3).set(ev.usedSuit);
+      new Uint32Array(this.ex.memory.buffer, sPtr, survCnt * 4).set(survMovesU32);
+      const ok = this.ex.apply_ultra_2opt_gpu_survivors(
+        ev.team[0], ev.team[1], ev.team[2],
+        rPtr, eqPtr, uxPtr, usPtr, sPtr, survCnt, this._deepOutPtr,
+      );
+      if (ok !== 1) return ev;
+      const outEv = this._decodeFullTeamOut(this._deepOutPtr);
+      return outEv && outEv.grandTotal > ev.grandTotal ? outEv : ev;
+    } finally {
+      this.ex.wasm_free(rPtr, 9 * 2);
+      this.ex.wasm_free(eqPtr, 3 * 4);
+      this.ex.wasm_free(uxPtr, 3 * 4);
+      this.ex.wasm_free(usPtr, 3 * 4);
+      this.ex.wasm_free(sPtr, survCnt * 4 * 4);
+    }
   }
 
   scanTriplesRange(chefList, startI0, endI0, maxOut = 320) {
@@ -794,8 +969,8 @@ export class WasmSolverBridge {
     }
   }
 
-  _decodeFullTeamOut() {
-    const out = new Int32Array(this.ex.memory.buffer, this._deepOutPtr, 128);
+  _decodeFullTeamOut(outPtr = this._deepOutPtr) {
+    const out = new Int32Array(this.ex.memory.buffer, outPtr, 128);
     const grandTotal = out[0];
     const scoreAfterDisk = out[1];
     const scoreAfterEquip = out[2];
@@ -896,6 +1071,10 @@ export class WasmSolverBridge {
       grandTotal,
       team: outTeam,
       rec9: Array.from(outRec9),
+      qty9: Array.from(outQty9),
+      equipIds: [out[25], out[26], out[27]],
+      usedX: [out[100], out[101], out[102]],
+      usedSuit: [out[103], out[104], out[105]],
       formatted,
     };
   }

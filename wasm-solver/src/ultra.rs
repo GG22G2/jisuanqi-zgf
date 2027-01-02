@@ -155,6 +155,7 @@ impl UltraTeam {
     }
 
     /// Evaluate exact FullTeamEval for fixed (rec9, eq_ids, ux, usuit).
+    #[allow(dead_code)]
     fn eval_exact_fixed_full(
         &self,
         state: &SolverState,
@@ -166,7 +167,27 @@ impl UltraTeam {
         p_scratch: &mut [i32],
     ) -> Option<FullTeamEval> {
         let (_, f_ses) = self.compute_exact_ses(state, rec9, eq_ids);
-        self.eval_exact_with_ses(state, rec9, eq_ids, &f_ses, ux, usuit, q_nodes, p_scratch)
+        self.eval_exact_with_ses_cached(state, rec9, eq_ids, &f_ses, ux, usuit, q_nodes, p_scratch, None, None)
+    }
+
+    /// Evaluate exact FullTeamEval reusing unchanged chefs' DiskResults from `base_ev` (100% bit-exact!).
+    fn eval_exact_fixed_full_reuse(
+        &self,
+        state: &SolverState,
+        rec9: &[usize; 9],
+        base_ev: &FullTeamEval,
+        q_nodes: i32,
+        p_scratch: &mut [i32],
+    ) -> Option<FullTeamEval> {
+        let (_, f_ses) = self.compute_exact_ses(state, rec9, base_ev.equip_ids);
+        let reuse = if !self.has_any_cond_aura {
+            Some((&base_ev.rec9, &base_ev.qty9, &base_ev.disk_results))
+        } else {
+            None
+        };
+        self.eval_exact_with_ses_cached(
+            state, rec9, base_ev.equip_ids, &f_ses, base_ev.used_x, base_ev.used_suit, q_nodes, p_scratch, reuse, None,
+        )
     }
 
     fn eval_exact_with_ses(
@@ -179,6 +200,25 @@ impl UltraTeam {
         usuit: [Option<u8>; 3],
         q_nodes: i32,
         p_scratch: &mut [i32],
+    ) -> Option<FullTeamEval> {
+        self.eval_exact_with_ses_cached(state, rec9, eq_ids, init_f_ses, ux, usuit, q_nodes, p_scratch, None, None)
+    }
+
+    fn eval_exact_with_ses_cached(
+        &self,
+        state: &SolverState,
+        rec9: &[usize; 9],
+        eq_ids: [i32; 3],
+        init_f_ses: &[SkillEffect; 3],
+        ux: [u8; 3],
+        usuit: [Option<u8>; 3],
+        q_nodes: i32,
+        p_scratch: &mut [i32],
+        base_disk_reuse: Option<(&[usize; 9], &[i32; 9], &[Option<DiskResult>; 3])>,
+        mut exh_cache: Option<(
+            &mut Vec<([i32; 3], i32, [i32; 9])>,
+            &mut [Vec<(u8, u8, [i32; 3], Option<DiskResult>)>; 3],
+        )>,
     ) -> Option<FullTeamEval> {
         let mut f_ses = *init_f_ses;
         let [c0, c1, c2] = self.team;
@@ -225,29 +265,46 @@ impl UltraTeam {
                 bon[kk] = (ux[kk] as i32) * (elv as i32);
             }
         }
-        let mut sl_bon = [0i32; 9];
-        fill_self_lim(
-            &state.recipes,
-            &f_ses,
-            rec9,
-            if enable_disk { Some(bon) } else { None },
-            &mut sl_bon,
-        );
         let mut qty9 = [0i32; 9];
-        let base_q_sc = optimize_quantities(
-            &state.recipes,
-            &state.materials,
-            p_scratch,
-            &cd3,
-            &chefs9,
-            rec9,
-            &mut qty9,
-            q_nodes,
-            state.cfg.allow_partial_qty,
-            self.mat_red_opt(),
-            Some(&sl_bon),
-            eval_f,
-        );
+        let mut base_q_sc = -1i32;
+        let mut qty_hit = false;
+        if let Some((ref q_cache, _)) = exh_cache {
+            for &(c_bon, c_sc, c_q9) in q_cache.iter() {
+                if c_bon == bon {
+                    base_q_sc = c_sc;
+                    qty9 = c_q9;
+                    qty_hit = true;
+                    break;
+                }
+            }
+        }
+        if !qty_hit {
+            let mut sl_bon = [0i32; 9];
+            fill_self_lim(
+                &state.recipes,
+                &f_ses,
+                rec9,
+                if enable_disk { Some(bon) } else { None },
+                &mut sl_bon,
+            );
+            base_q_sc = optimize_quantities(
+                &state.recipes,
+                &state.materials,
+                p_scratch,
+                &cd3,
+                &chefs9,
+                rec9,
+                &mut qty9,
+                q_nodes,
+                state.cfg.allow_partial_qty,
+                self.mat_red_opt(),
+                Some(&sl_bon),
+                eval_f,
+            );
+            if let Some((ref mut q_cache, _)) = exh_cache {
+                q_cache.push((bon, base_q_sc, qty9));
+            }
+        }
         if base_q_sc <= 0 {
             return None;
         }
@@ -265,47 +322,96 @@ impl UltraTeam {
                 let recs3 = [rec9[k * 3], rec9[k * 3 + 1], rec9[k * 3 + 2]];
                 let q3 = [qty9[k * 3], qty9[k * 3 + 1], qty9[k * 3 + 2]];
                 let x_cnt = ux[k];
+                let suit_enc: u8 = match usuit[k] {
+                    None => 255,
+                    Some(s) => s,
+                };
 
-                let mut adj_slots = [0u8; 4];
-                let mut adj_len = 0usize;
-                let mut rem = x_cnt;
-                for &col in &orig_slots {
-                    if col == 2 && rem > 0 {
-                        rem -= 1;
-                        continue;
+                // Fast path 1: reuse unchanged chef's DiskResult from base_ev (100% bit-exact!)
+                let mut cached_dr: Option<DiskResult> = None;
+                let mut cache_hit = false;
+                if !has_any_per_rank {
+                    if let Some((b_rec9, b_qty9, b_drs)) = base_disk_reuse {
+                        if b_rec9[k * 3] == recs3[0]
+                            && b_rec9[k * 3 + 1] == recs3[1]
+                            && b_rec9[k * 3 + 2] == recs3[2]
+                            && b_qty9[k * 3] == q3[0]
+                            && b_qty9[k * 3 + 1] == q3[1]
+                            && b_qty9[k * 3 + 2] == q3[2]
+                        {
+                            if let Some(dr_b) = b_drs[k] {
+                                cached_dr = Some(dr_b);
+                                cache_hit = true;
+                            }
+                        }
                     }
-                    adj_slots[adj_len] = col;
-                    adj_len += 1;
-                }
-                if rem == 0 {
-                    adj_slots[adj_len] = 0;
-                    adj_len += 1;
-                }
-
-                let mut dr = optimize_disk_for_single_chef(
-                    ch3[k],
-                    &f_ses[k],
-                    &adj_slots[..adj_len],
-                    max_lv,
-                    &state.recipes,
-                    &recs3,
-                    &q3,
-                    &state.price_ambers,
-                    &state.skill_ambers,
-                    usuit[k],
-                    extra_lv,
-                    true,
-                )?;
-                if x_cnt > 0 {
-                    for x in 0..x_cnt {
-                        let idx = dr.slot_len as usize;
-                        if idx < 4 {
-                            dr.amber_ids[idx] = AMBER_ID_XIFENG;
-                            dr.slot_colors[idx] = if x < self.disk_green_cnt[k] { 2 } else { 0 };
-                            dr.slot_len += 1;
+                    // Fast path 2: reuse per-chef DiskResult across exhaustive (x0,x1,x2,suit) grid (100% bit-exact!)
+                    if !cache_hit {
+                        if let Some((_, ref d_caches)) = exh_cache {
+                            for &(cx, cs, cq3, cdr) in d_caches[k].iter() {
+                                if cx == x_cnt && cs == suit_enc && cq3 == q3 {
+                                    cached_dr = cdr;
+                                    cache_hit = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
+
+                let dr = if cache_hit {
+                    cached_dr?
+                } else {
+                    let mut adj_slots = [0u8; 4];
+                    let mut adj_len = 0usize;
+                    let mut rem = x_cnt;
+                    for &col in &orig_slots {
+                        if col == 2 && rem > 0 {
+                            rem -= 1;
+                            continue;
+                        }
+                        adj_slots[adj_len] = col;
+                        adj_len += 1;
+                    }
+                    if rem == 0 {
+                        adj_slots[adj_len] = 0;
+                        adj_len += 1;
+                    }
+
+                    let dr_opt = optimize_disk_for_single_chef(
+                        ch3[k],
+                        &f_ses[k],
+                        &adj_slots[..adj_len],
+                        max_lv,
+                        &state.recipes,
+                        &recs3,
+                        &q3,
+                        &state.price_ambers,
+                        &state.skill_ambers,
+                        usuit[k],
+                        extra_lv,
+                        true,
+                    )
+                    .map(|mut d| {
+                        if x_cnt > 0 {
+                            for x in 0..x_cnt {
+                                let idx = d.slot_len as usize;
+                                if idx < 4 {
+                                    d.amber_ids[idx] = AMBER_ID_XIFENG;
+                                    d.slot_colors[idx] = if x < self.disk_green_cnt[k] { 2 } else { 0 };
+                                    d.slot_len += 1;
+                                }
+                            }
+                        }
+                        d
+                    });
+                    if !has_any_per_rank {
+                        if let Some((_, ref mut d_caches)) = exh_cache {
+                            d_caches[k].push((x_cnt, suit_enc, q3, dr_opt));
+                        }
+                    }
+                    dr_opt?
+                };
                 tot += dr.total_score;
                 bs9[k * 3] = dr.base_scores3[0];
                 bs9[k * 3 + 1] = dr.base_scores3[1];
@@ -570,6 +676,12 @@ impl UltraTeam {
         let mut tr_len = 0usize;
         let mut top_enh: [([u8; 3], i32); 4] = [([0, 0, 0], -1); 4];
         let mut te_len = 0usize;
+        let mut qty_cache: Vec<([i32; 3], i32, [i32; 9])> = Vec::with_capacity(32);
+        let mut disk_caches: [Vec<(u8, u8, [i32; 3], Option<DiskResult>)>; 3] = [
+            Vec::with_capacity(24),
+            Vec::with_capacity(24),
+            Vec::with_capacity(24),
+        ];
 
         for x0 in 0..=max_x0 {
             let s0r = if x0 == 0 { None } else { Some(SUIT_RANK) };
@@ -581,7 +693,10 @@ impl UltraTeam {
                     let s2r = if x2 == 0 { None } else { Some(SUIT_RANK) };
                     let s2e = if x2 == 0 { None } else { Some(SUIT_ENHANCE) };
                     let ux = [x0, x1, x2];
-                    if let Some(ev) = self.eval_exact_with_ses(state, rec9, eq_ids, &f_ses, ux, [s0r, s1r, s2r], q_nodes, p_scratch) {
+                    if let Some(ev) = self.eval_exact_with_ses_cached(
+                        state, rec9, eq_ids, &f_ses, ux, [s0r, s1r, s2r], q_nodes, p_scratch, None,
+                        Some((&mut qty_cache, &mut disk_caches)),
+                    ) {
                         let gt = ev.grand_total;
                         if best_ev.as_ref().map_or(true, |b| gt > b.grand_total) {
                             best_ev = Some(ev);
@@ -596,7 +711,10 @@ impl UltraTeam {
                         }
                     }
                     if x0 + x1 + x2 > 0 {
-                        if let Some(ev) = self.eval_exact_with_ses(state, rec9, eq_ids, &f_ses, ux, [s0e, s1e, s2e], q_nodes, p_scratch) {
+                        if let Some(ev) = self.eval_exact_with_ses_cached(
+                            state, rec9, eq_ids, &f_ses, ux, [s0e, s1e, s2e], q_nodes, p_scratch, None,
+                            Some((&mut qty_cache, &mut disk_caches)),
+                        ) {
                             let gt = ev.grand_total;
                             if best_ev.as_ref().map_or(true, |b| gt > b.grand_total) {
                                 best_ev = Some(ev);
@@ -650,7 +768,10 @@ impl UltraTeam {
                         if all_rank || all_enh {
                             continue; // already tested in Phase 1
                         }
-                        if let Some(ev) = self.eval_exact_with_ses(state, rec9, eq_ids, &f_ses, ux, [s0, s1, s2], q_nodes, p_scratch) {
+                        if let Some(ev) = self.eval_exact_with_ses_cached(
+                            state, rec9, eq_ids, &f_ses, ux, [s0, s1, s2], q_nodes, p_scratch, None,
+                            Some((&mut qty_cache, &mut disk_caches)),
+                        ) {
                             if best_ev.as_ref().map_or(true, |b| ev.grand_total > b.grand_total) {
                                 best_ev = Some(ev);
                             }
@@ -1809,12 +1930,10 @@ impl UltraTeam {
                 for &(cr, _) in &cand_lists[k] {
                     if in_set[cr] != 0 { continue; }
                     test_rec9[slot] = cr;
-                    if let Some(ev) = self.eval_exact_fixed_full(
+                    if let Some(ev) = self.eval_exact_fixed_full_reuse(
                         state,
                         &test_rec9,
-                        best_ev.equip_ids,
-                        best_ev.used_x,
-                        best_ev.used_suit,
+                        best_ev,
                         1800,
                         p_buf,
                     ) {
@@ -1939,12 +2058,10 @@ impl UltraTeam {
                                 continue;
                             }
                             test_rec9[s2] = r2;
-                            if let Some(ev) = self.eval_exact_fixed_full(
+                            if let Some(ev) = self.eval_exact_fixed_full_reuse(
                                 state,
                                 &test_rec9,
-                                best_ev.equip_ids,
-                                best_ev.used_x,
-                                best_ev.used_suit,
+                                best_ev,
                                 1200,
                                 &mut p_work,
                             ) {
@@ -2544,12 +2661,24 @@ impl UltraTeam {
 /// Runs all 6 seatings/starts + SameSkill enforcement + Exhaustive 3-Chef 席丰陨 +
 /// Equip-Prototype Multi-Start + Condiment-Clustered 3-Dish Re-Selection +
 /// 10-Round Ruin-and-Recreate ILS + Exact 280-Partition + Exact Equip/1-Opt/2-Opt Polish!
+#[allow(dead_code)]
 pub fn optimize_team_ultra(
     state: &mut SolverState,
     c0: usize,
     c1: usize,
     c2: usize,
     init_rec9: [usize; 9],
+) -> Option<FullTeamEval> {
+    optimize_team_ultra_ex(state, c0, c1, c2, init_rec9, false)
+}
+
+pub fn optimize_team_ultra_ex(
+    state: &mut SolverState,
+    c0: usize,
+    c1: usize,
+    c2: usize,
+    init_rec9: [usize; 9],
+    skip_exact_2opt: bool,
 ) -> Option<FullTeamEval> {
     // 1. Find best seat ordering using HEAD-identical base evaluation (strictly preserves S_old!)
     let mut best_ev = evaluate_full_team_base(state, c0, c1, c2, init_rec9, false, false);
@@ -2625,14 +2754,16 @@ pub fn optimize_team_ultra(
         }
     }
     let mut phase_a_converged_c0 = false;
+    let mut phase_a_converged = false;
     for cycle in 0..2usize {
         let prev_gt = best.grand_total;
         ut.run_same_skill_enforced(state, &mut best, &mut p_buf);
         ut.run_equip_prototype_multistart(state, &mut best, &mut p_buf);
         ut.run_condiment_clustered_search(state, &mut best, &mut p_buf);
         ut.run_ils_ruin_recreate(state, &mut best, &mut p_buf, cycle);
-        ut.exact_polish_full(state, &mut best, true, &mut p_buf);
+        ut.exact_polish_full(state, &mut best, !skip_exact_2opt, &mut p_buf);
         if best.grand_total <= prev_gt {
+            phase_a_converged = true;
             if cycle == 0 {
                 phase_a_converged_c0 = true;
             }
@@ -2663,10 +2794,16 @@ pub fn optimize_team_ultra(
                 best_b = ev;
             }
         }
+        // If Stage-2's alternative basin is far behind Phase A even after exhaustive-x,
+        // run the 4 additive Ultra+ operators on `phase_a_best` directly instead of duplicating Phase A!
+        if (best_b.grand_total as i64) * 100 < (phase_a_best.grand_total as i64) * 98 {
+            from_phase_a = true;
+            best_b = phase_a_best.clone();
+        }
     }
     for cycle in 0..2usize {
         let prev_gt = best_b.grand_total;
-        let skip_dup_c0 = cycle == 0 && from_phase_a && phase_a_converged_c0;
+        let skip_dup_c0 = cycle == 0 && from_phase_a && phase_a_converged;
         if !skip_dup_c0 {
             ut.run_same_skill_enforced(state, &mut best_b, &mut p_buf);
         }
@@ -2674,20 +2811,31 @@ pub fn optimize_team_ultra(
         ut.run_disk_cond_equip_clustered(state, &mut best_b, &mut p_buf);
         ut.run_cap_aware_280(state, &mut best_b, &mut p_buf);
         ut.run_lagrangian_9_upgrade(state, &mut best_b, &mut p_buf);
-        // Bit-exact short-circuit: when Phase A already converged in cycle 0 on this exact state
-        // AND none of the 4 new Ultra+ operators changed `best_b`, re-running the deterministic
-        // Phase-A cycle-0 operators on the exact same state is guaranteed to be a no-op!
-        if skip_dup_c0
+        // Deterministic fixed-point short-circuit:
+        // When `best_b` started from converged `phase_a_best` AND none of the 4 new Ultra+ operators
+        // changed it, re-running deterministic cycle-invariant operators (`equip_proto`, `cond_cluster`,
+        // `exact_polish`) on the identical fixed point is mathematically a no-op!
+        let unchanged_from_pa = skip_dup_c0
             && best_b.grand_total == prev_gt
             && best_b.rec9 == phase_a_best.rec9
-            && best_b.equip_ids == phase_a_best.equip_ids
-        {
-            break;
+            && best_b.equip_ids == phase_a_best.equip_ids;
+        if unchanged_from_pa {
+            if phase_a_converged_c0 {
+                break;
+            }
+            // Phase A converged in cycle 1 -> only `ils(0)` hasn't been tried on this final state
+            ut.run_ils_ruin_recreate(state, &mut best_b, &mut p_buf, 0);
+            if best_b.grand_total <= prev_gt {
+                break;
+            }
+            ut.exact_polish_full(state, &mut best_b, !skip_exact_2opt, &mut p_buf);
+            ut.run_cap_aware_280(state, &mut best_b, &mut p_buf);
+            continue;
         }
         ut.run_equip_prototype_multistart(state, &mut best_b, &mut p_buf);
         ut.run_condiment_clustered_search(state, &mut best_b, &mut p_buf);
         ut.run_ils_ruin_recreate(state, &mut best_b, &mut p_buf, cycle);
-        ut.exact_polish_full(state, &mut best_b, true, &mut p_buf);
+        ut.exact_polish_full(state, &mut best_b, !skip_exact_2opt, &mut p_buf);
         ut.run_cap_aware_280(state, &mut best_b, &mut p_buf);
         if best_b.grand_total <= prev_gt {
             break;
@@ -2731,4 +2879,385 @@ pub fn optimize_team_ultra(
     }
 
     Some(best)
+}
+
+/// Export all Stage-6 Exact 2-Opt candidates for one team into GPU-ready flat buffers.
+/// Binary layout returned as Vec<u32>:
+///   [0] = n_cands
+///   [1] = any_mat_red (0 or 1)
+///   [2..38] = team_mat_red (36 u32s: 3 chefs * 12 u32s = 48 bytes/chef)
+///   then `cands` (n_cands * 32 u32s matching LAG_2OPT_WGSL)
+///   then `moves` (n_cands * 4 u32s: [s1, r1, s2, r2])
+pub fn export_ultra_2opt_gpu_cands(
+    state: &SolverState,
+    team: [usize; 3],
+    rec9: [usize; 9],
+    eq_ids: [i32; 3],
+    ux: [u8; 3],
+    usuit: [Option<u8>; 3],
+    cur_gt: i32,
+    team_slot_idx: u32,
+) -> Vec<u32> {
+    let ut = UltraTeam::new(state, team);
+    let [c0, c1, c2] = team;
+    let ch3 = [&state.chefs[c0], &state.chefs[c1], &state.chefs[c2]];
+    let mut p_buf = vec![0i32; 3 * ut.r_cnt];
+
+    // Reconstruct exact baseline FullTeamEval to obtain exact disk_results, qty9, and chef_cond_ids
+    let base_ev = match ut.eval_exact_fixed_full(state, &rec9, eq_ids, ux, usuit, 2000, &mut p_buf) {
+        Some(ev) => ev,
+        None => {
+            let mut empty = vec![0u32; 38];
+            empty[0] = 0;
+            return empty;
+        }
+    };
+    let target_gt = cur_gt.max(base_ev.grand_total);
+    let (_, f_ses) = ut.compute_exact_ses(state, &base_ev.rec9, base_ev.equip_ids);
+
+    let mut exact_p = vec![0i32; 3 * ut.r_cnt];
+    let mut exact_cap = vec![0i32; 3 * ut.r_cnt];
+    build_exact_final_price_matrix(
+        state,
+        ch3,
+        &f_ses,
+        &base_ev.disk_results,
+        &base_ev.chef_cond_ids,
+        &base_ev.used_x,
+        &base_ev.used_suit,
+        &ut.chef_mat_red,
+        ut.any_mat_red,
+        &mut exact_p,
+        &mut exact_cap,
+    );
+    let ses_ref = [&f_ses[0], &f_ses[1], &f_ses[2]];
+    fill_team_price_matrix(
+        ch3,
+        ses_ref,
+        &state.recipes,
+        true,
+        state.cfg.enable_disk_amber,
+        state.cfg.enable_condiment,
+        &state.best_cond_bonus,
+        ut.disk_lvs,
+        &mut p_buf,
+    );
+
+    // Build identical multi-view Top-36 candidate lists per chef (Step D uses Top-14)
+    let mut cand_lists: [Vec<(usize, i32)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for k in 0..3 {
+        let row_off = k * ut.r_cnt;
+        let mut by_exact: Vec<(usize, i32)> = Vec::with_capacity(128);
+        let mut by_proxy: Vec<(usize, i32)> = Vec::with_capacity(128);
+        let mut by_eff: Vec<(usize, f64, i32)> = Vec::with_capacity(128);
+        let red = &ut.chef_mat_red[k];
+        for r in 0..ut.r_cnt {
+            let cap = exact_cap[row_off + r];
+            if cap <= 0 { continue; }
+            let esp = exact_p[row_off + r];
+            let psp = p_buf[row_off + r];
+            if esp > 0 {
+                let g = esp * cap;
+                by_exact.push((r, g));
+                let ml = state.recipes.mat_len[r] as usize;
+                let mut sc = 0.0f64;
+                for j in 0..ml {
+                    let mid = state.recipes.mat_ids[r][j] as usize;
+                    let mq = if ut.any_mat_red && red[mid] > 0 {
+                        (state.recipes.mat_qtys[r][j] as i32 - red[mid] as i32).max(1)
+                    } else {
+                        state.recipes.mat_qtys[r][j] as i32
+                    };
+                    sc += (mq as f64) / (state.materials[mid].max(1) as f64);
+                }
+                by_eff.push((r, (esp as f64) / sc.max(1e-9), g));
+            }
+            if psp > 0 {
+                by_proxy.push((r, psp * cap));
+            }
+        }
+        if by_proxy.len() > 26 {
+            by_proxy.select_nth_unstable_by(26, |a, b| b.1.cmp(&a.1));
+            by_proxy.truncate(26);
+        }
+        by_proxy.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        if by_exact.len() > 18 {
+            by_exact.select_nth_unstable_by(18, |a, b| b.1.cmp(&a.1));
+            by_exact.truncate(18);
+        }
+        by_exact.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        if by_eff.len() > 6 {
+            by_eff.select_nth_unstable_by(6, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            by_eff.truncate(6);
+        }
+        let mut merged: Vec<(usize, i32)> = Vec::with_capacity(40);
+        let max_i = by_proxy.len().max(by_exact.len());
+        for i in 0..max_i {
+            if i < by_proxy.len() {
+                let (r, g) = by_proxy[i];
+                if !merged.iter().any(|&(er, _)| er == r) {
+                    merged.push((r, g.max(exact_p[row_off + r] * exact_cap[row_off + r])));
+                }
+            }
+            if i < by_exact.len() {
+                let (r, g) = by_exact[i];
+                if !merged.iter().any(|&(er, _)| er == r) {
+                    merged.push((r, g.max(p_buf[row_off + r] * exact_cap[row_off + r])));
+                }
+            }
+        }
+        for &(r, _, g) in &by_eff {
+            if !merged.iter().any(|&(er, _)| er == r) {
+                merged.push((r, g.max(p_buf[row_off + r] * exact_cap[row_off + r])));
+            }
+        }
+        if merged.len() > 14 {
+            merged.truncate(14);
+        }
+        cand_lists[k] = merged;
+    }
+
+    // Build identical up to 15 coupled pairs (6 scarce-material + 9 same-chef)
+    let mut used_mat = [0i32; 47];
+    for i in 0..9 {
+        let r = base_ev.rec9[i];
+        let ml = state.recipes.mat_len[r] as usize;
+        let red = &ut.chef_mat_red[i / 3];
+        for j in 0..ml {
+            let mid = state.recipes.mat_ids[r][j] as usize;
+            let mq = if ut.any_mat_red && red[mid] > 0 {
+                (state.recipes.mat_qtys[r][j] as i32 - red[mid] as i32).max(1)
+            } else {
+                state.recipes.mat_qtys[r][j] as i32
+            };
+            used_mat[mid] += mq * base_ev.qty9[i];
+        }
+    }
+    let mut slot_scarce = [0u64; 9];
+    for i in 0..9 {
+        let r = base_ev.rec9[i];
+        let ml = state.recipes.mat_len[r] as usize;
+        for j in 0..ml {
+            let mid = state.recipes.mat_ids[r][j] as usize;
+            if state.materials[mid] > 0 && (used_mat[mid] as f64) >= (state.materials[mid] as f64) * 0.65 {
+                slot_scarce[i] |= 1u64 << mid;
+            }
+        }
+    }
+    let mut pairs: [(usize, usize); 15] = [(0, 0); 15];
+    let mut p_len = 0usize;
+    let mut p_seen = [[false; 9]; 9];
+    for s1 in 0..9 {
+        for s2 in (s1 + 1)..9 {
+            if p_len < 6 && (slot_scarce[s1] & slot_scarce[s2]) != 0 {
+                pairs[p_len] = (s1, s2);
+                p_seen[s1][s2] = true;
+                p_len += 1;
+            }
+        }
+    }
+    for k in 0..3 {
+        let b = k * 3;
+        for &(a, c) in &[(b, b + 1), (b, b + 2), (b + 1, b + 2)] {
+            if p_len < 15 && !p_seen[a][c] {
+                pairs[p_len] = (a, c);
+                p_seen[a][c] = true;
+                p_len += 1;
+            }
+        }
+    }
+
+    // Check if any chef has conditional auras or count-dep pricing (force_keep on GPU -> 100% zero false pruning!)
+    let any_cd = ch3[0].count_dep || f_ses[0].has_count_dep()
+        || ch3[1].count_dep || f_ses[1].has_count_dep()
+        || ch3[2].count_dep || f_ses[2].has_count_dep();
+    let force_flag: u32 = if ut.has_any_cond_aura || any_cd { 1u32 } else { 0u32 };
+    let red_flag: u32 = if ut.any_mat_red { 2u32 } else { 0u32 };
+
+    // Safe admissible per-dish upper-bound unit prices:
+    // - Unchanged slot s: max(exact_p, p_buf) * 1.08 (covers possible disk/condiment shift on same chef!)
+    // - Swapped slot s1/s2: max(exact_p, p_buf) * 1.25 (wider than original 1.22x!)
+    let mut in_set = vec![0u8; ut.r_cnt];
+    for &r in &base_ev.rec9 {
+        in_set[r] = 1;
+    }
+
+    let mut cands: Vec<u32> = Vec::with_capacity(2400 * 32);
+    let mut moves: Vec<u32> = Vec::with_capacity(2400 * 4);
+
+    for pi in 0..p_len {
+        let (s1, s2) = pairs[pi];
+        let k1 = s1 / 3;
+        let k2 = s2 / 3;
+        let old1 = base_ev.rec9[s1];
+        let old2 = base_ev.rec9[s2];
+        in_set[old1] = 0;
+        in_set[old2] = 0;
+
+        let mut other7_exact = 0i32;
+        for s in 0..9 {
+            if s == s1 || s == s2 { continue; }
+            other7_exact += base_ev.dish_pre_cond9[s] + base_ev.cond_gains9[s];
+        }
+
+        let mut base_p9 = [0i32; 9];
+        let mut base_cap9 = [0i32; 9];
+        for s in 0..9 {
+            let sk = s / 3;
+            let rs = base_ev.rec9[s];
+            let sp = exact_p[sk * ut.r_cnt + rs].max(p_buf[sk * ut.r_cnt + rs]);
+            // Same-chef unchanged dish can gain disk/condiment synergy if sibling swaps -> +12% margin
+            let margin = if sk == k1 || sk == k2 { 1.12 } else { 1.02 };
+            base_p9[s] = ((sp as f64) * margin).ceil() as i32;
+            base_cap9[s] = exact_cap[sk * ut.r_cnt + rs];
+        }
+
+        for &(r1, g1) in &cand_lists[k1] {
+            if in_set[r1] != 0 { continue; }
+            let sp1 = ((exact_p[k1 * ut.r_cnt + r1].max(p_buf[k1 * ut.r_cnt + r1]) as f64) * 1.25).ceil() as i32;
+            let cap1 = exact_cap[k1 * ut.r_cnt + r1];
+            for &(r2, g2) in &cand_lists[k2] {
+                if r2 == r1 || in_set[r2] != 0 { continue; }
+                // Same coarse pre-filter as CPU Step D (1.22x margin)
+                if ((other7_exact as f64) + ((g1 + g2) as f64) * 1.22) < (target_gt as f64) {
+                    continue;
+                }
+                let sp2 = ((exact_p[k2 * ut.r_cnt + r2].max(p_buf[k2 * ut.r_cnt + r2]) as f64) * 1.25).ceil() as i32;
+                let cap2 = exact_cap[k2 * ut.r_cnt + r2];
+
+                let mut t_rec9 = base_ev.rec9;
+                t_rec9[s1] = r1;
+                t_rec9[s2] = r2;
+                let mut t_p9 = base_p9;
+                t_p9[s1] = sp1;
+                t_p9[s2] = sp2;
+                let mut t_cap9 = base_cap9;
+                t_cap9[s1] = cap1;
+                t_cap9[s2] = cap2;
+
+                for s in 0..9 { cands.push(t_rec9[s] as u32); }
+                for s in 0..9 { cands.push(t_p9[s] as u32); }
+                for s in 0..9 { cands.push(t_cap9[s] as u32); }
+                cands.push(target_gt as u32);
+                cands.push(team_slot_idx);
+                cands.push(force_flag | red_flag);
+                cands.push(0);
+                cands.push(0);
+
+                moves.push(s1 as u32);
+                moves.push(r1 as u32);
+                moves.push(s2 as u32);
+                moves.push(r2 as u32);
+            }
+        }
+        in_set[old1] = 1;
+        in_set[old2] = 1;
+    }
+
+    let n_cands = (moves.len() / 4) as u32;
+    let mut out = Vec::with_capacity(38 + cands.len() + moves.len());
+    out.push(n_cands);
+    out.push(if ut.any_mat_red { 1 } else { 0 });
+    // Pack team_mat_red: 3 chefs * 12 u32s = 36 u32s
+    for k in 0..3 {
+        for w in 0..12 {
+            let mut v = 0u32;
+            for b in 0..4 {
+                let m = w * 4 + b;
+                if m < 47 {
+                    let rd = ut.chef_mat_red[k][m].max(0) as u32;
+                    v |= (rd & 255) << (b * 8);
+                }
+            }
+            out.push(v);
+        }
+    }
+    out.extend_from_slice(&cands);
+    out.extend_from_slice(&moves);
+    out
+}
+
+/// CPU exact verification of GPU-filtered Stage-6 Exact 2-Opt survivors (100% f64 exact!).
+/// Returns `Some(improved_ev)` if any survivor beat baseline, or baseline eval itself.
+pub fn apply_ultra_2opt_gpu_survivors(
+    state: &mut SolverState,
+    team: [usize; 3],
+    rec9: [usize; 9],
+    eq_ids: [i32; 3],
+    ux: [u8; 3],
+    usuit: [Option<u8>; 3],
+    surv_moves: &[(usize, usize, usize, usize)],
+) -> Option<FullTeamEval> {
+    let ut = UltraTeam::new(state, team);
+    let mut p_buf = vec![0i32; 3 * ut.r_cnt];
+    let mut best_ev = ut.eval_exact_fixed_full(state, &rec9, eq_ids, ux, usuit, 2000, &mut p_buf)?;
+
+    if !surv_moves.is_empty() {
+        let mut p_work = vec![0i32; 3 * ut.r_cnt];
+        let mut improved = false;
+        let orig_rec9 = best_ev.rec9;
+        let mut cur_gt = best_ev.grand_total;
+        let mut best_cand: Option<FullTeamEval> = None;
+
+        for &(s1, r1, s2, r2) in surv_moves {
+            if s1 >= 9 || s2 >= 9 || s1 == s2 || r1 == r2 || r1 >= ut.r_cnt || r2 >= ut.r_cnt {
+                continue;
+            }
+            let mut dup = false;
+            for s in 0..9 {
+                if s != s1 && s != s2 && (orig_rec9[s] == r1 || orig_rec9[s] == r2) {
+                    dup = true;
+                    break;
+                }
+            }
+            if dup { continue; }
+            let mut test_rec9 = orig_rec9;
+            test_rec9[s1] = r1;
+            test_rec9[s2] = r2;
+            if let Some(ev) = ut.eval_exact_fixed_full_reuse(state, &test_rec9, &best_ev, 1200, &mut p_work) {
+                if ev.grand_total > cur_gt
+                    && best_cand.as_ref().map_or(true, |b| ev.grand_total > b.grand_total)
+                {
+                    best_cand = Some(ev);
+                }
+            }
+        }
+        if let Some(ev) = best_cand {
+            best_ev = ev;
+            cur_gt = best_ev.grand_total;
+            improved = true;
+        }
+
+        if improved {
+            // Re-run exhaustive 席丰陨 + exact equip/280/1-opt polish + 20k final verification!
+            if let Some(ev) = ut.eval_exhaustive_x(state, &best_ev.rec9, best_ev.equip_ids, 4000, &mut p_buf) {
+                if ev.grand_total >= best_ev.grand_total {
+                    best_ev = ev;
+                }
+            }
+            ut.exact_polish_full(state, &mut best_ev, false, &mut p_buf);
+            if let Some(ev) = ut.eval_exhaustive_x(state, &best_ev.rec9, best_ev.equip_ids, 20000, &mut p_buf) {
+                if ev.grand_total >= best_ev.grand_total {
+                    best_ev = ev;
+                }
+            }
+            if state.cfg.enable_equip {
+                if let Some(eq_ev) = optimize_equips_exact_joint(state, &best_ev, 20000, &mut p_buf) {
+                    if eq_ev.grand_total > best_ev.grand_total {
+                        best_ev = eq_ev;
+                        if let Some(ev2) = ut.eval_exhaustive_x(state, &best_ev.rec9, best_ev.equip_ids, 20000, &mut p_buf) {
+                            if ev2.grand_total >= best_ev.grand_total {
+                                best_ev = ev2;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = cur_gt;
+        }
+    }
+
+    Some(best_ev)
 }

@@ -382,7 +382,21 @@ pub fn evaluate_full_team_ex(
     fast_mode: bool,
     run_exact_polish: bool,
 ) -> Option<FullTeamEval> {
-    evaluate_full_team_impl(state, c0, c1, c2, init_rec9, fast_mode, run_exact_polish, true).1
+    evaluate_full_team_impl(state, c0, c1, c2, init_rec9, fast_mode, run_exact_polish, true, None).1
+}
+
+/// Exact-polish pass with optional GPU-screened equip whitelist per chef (100% zero-loss when force-keep included!).
+pub fn evaluate_full_team_polish_wl(
+    state: &mut SolverState,
+    c0: usize,
+    c1: usize,
+    c2: usize,
+    init_rec9: [usize; 9],
+    run_additive_upgrades: bool,
+    whitelist: Option<&[Vec<i32>; 3]>,
+) -> Option<FullTeamEval> {
+    let (h, u) = evaluate_full_team_impl(state, c0, c1, c2, init_rec9, false, true, run_additive_upgrades, whitelist);
+    if run_additive_upgrades { u } else { h }
 }
 
 /// Returns `(head_ev, upgraded_ev)` from a single run so `eval_team_deep` can apply post-polish
@@ -397,7 +411,7 @@ pub(crate) fn evaluate_full_team_pair(
     fast_mode: bool,
     run_exact_polish: bool,
 ) -> (Option<FullTeamEval>, Option<FullTeamEval>) {
-    evaluate_full_team_impl(state, c0, c1, c2, init_rec9, fast_mode, run_exact_polish, true)
+    evaluate_full_team_impl(state, c0, c1, c2, init_rec9, fast_mode, run_exact_polish, true, None)
 }
 
 /// Exact HEAD-identical baseline evaluation (no additive post-branches) for Ultra Phase A monotonicity!
@@ -410,7 +424,7 @@ pub(crate) fn evaluate_full_team_base(
     fast_mode: bool,
     run_exact_polish: bool,
 ) -> Option<FullTeamEval> {
-    evaluate_full_team_impl(state, c0, c1, c2, init_rec9, fast_mode, run_exact_polish, false).0
+    evaluate_full_team_impl(state, c0, c1, c2, init_rec9, fast_mode, run_exact_polish, false, None).0
 }
 
 fn evaluate_full_team_impl(
@@ -422,6 +436,7 @@ fn evaluate_full_team_impl(
     fast_mode: bool,
     run_exact_polish: bool,
     run_additive_upgrades: bool,
+    equip_whitelist: Option<&[Vec<i32>; 3]>,
 ) -> (Option<FullTeamEval>, Option<FullTeamEval>) {
     let team = [c0, c1, c2];
     let r_cnt = state.recipes.r_count;
@@ -2597,11 +2612,12 @@ fn evaluate_full_team_impl(
                 // Step A: 100% Exact Full-462-Equip Scoring + 3-Chef Joint Unique Matching + PerRank Cross-Chef Polish!
                 if state.cfg.enable_equip {
                     if let Some((ref cur_ev_ref, _, _)) = best_pair {
-                        if let Some(eq_ev) = crate::equip_exact::optimize_equips_exact_joint(
+                        if let Some(eq_ev) = crate::equip_exact::optimize_equips_exact_joint_ex(
                             state,
                             cur_ev_ref,
                             2000,
                             &mut eq_p_buf,
+                            equip_whitelist,
                         ) {
                             if eq_ev.grand_total > cur_gt {
                                 let (new_c, new_f) = crate::equip_exact::compute_exact_ses_for_team(

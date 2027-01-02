@@ -647,6 +647,10 @@ pub fn fast_can_beat_target_ex(
     }
 
     // Stack-only fractional knapsack bound per congested material (only touched materials!)
+    // Also record bottleneck materials for joint Lagrangian dual UB when >= 2 materials are congested!
+    let mut bm_ids = [0usize; 8];
+    let mut bm_caps = [0.0f64; 8];
+    let mut mb = 0usize;
     let mut tm = touched_mask;
     while tm != 0 {
         let m = tm.trailing_zeros() as usize;
@@ -656,6 +660,11 @@ pub fn fast_can_beat_target_ex(
             return false;
         }
         if need[m] > materials[m] {
+            if mb < 8 {
+                bm_ids[mb] = m;
+                bm_caps[mb] = materials[m] as f64;
+                mb += 1;
+            }
             let mut rem = materials[m] - min_need[m];
             let mut ub = 0i32;
             let mut items = [(0.0f64, 0i32, 0i32, 0i32); 9]; // (ratio, sp, w, extra)
@@ -709,6 +718,71 @@ pub fn fast_can_beat_target_ex(
             if ub <= target_score {
                 return false;
             }
+        }
+    }
+
+    // Joint Multi-Material Lagrangian Dual Upper Bound (10-step subgradient, zero-false-pruning mathematical UB!)
+    // Triggers ONLY when >= 2 bottleneck materials interact simultaneously (the exact case that blows up B&B!)
+    if mb >= 2 {
+        let mut a_mat = [[0.0f64; 8]; 9];
+        let mut p_f = [0.0f64; 9];
+        let mut c_f = [0.0f64; 9];
+        for i in 0..9 {
+            p_f[i] = sp9[i] as f64;
+            c_f[i] = lim9[i] as f64;
+            let r = recipes9[i];
+            let ml = recipes.mat_len[r] as usize;
+            let mids = &recipes.mat_ids[r];
+            for j in 0..ml {
+                let mid = mids[j] as usize;
+                for b in 0..mb {
+                    if bm_ids[b] == mid {
+                        a_mat[i][b] = eff_a[i][j] as f64;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut lam = [0.0f64; 8];
+        let tgt_f = target_score as f64;
+        let mut step_scale = 0.45f64;
+        for _it in 0..10 {
+            let mut dual = 0.0f64;
+            let mut subg = [0.0f64; 8];
+            for b in 0..mb {
+                dual += lam[b] * bm_caps[b];
+                subg[b] = -bm_caps[b];
+            }
+            for i in 0..9 {
+                let mut cost = 0.0f64;
+                for b in 0..mb {
+                    cost += lam[b] * a_mat[i][b];
+                }
+                let rc = p_f[i] - cost;
+                let q_opt = if rc > 0.0 { c_f[i] } else { 1.0 };
+                dual += rc * q_opt;
+                for b in 0..mb {
+                    subg[b] += a_mat[i][b] * q_opt;
+                }
+            }
+            // Mathematical guarantee: ANY lambda >= 0 yields a valid LP upper bound; +2.0 guards f64 rounding.
+            if dual + 2.0 <= tgt_f {
+                return false;
+            }
+            let mut norm2 = 0.0f64;
+            for b in 0..mb {
+                norm2 += subg[b] * subg[b];
+            }
+            if norm2 < 1e-9 {
+                break;
+            }
+            let gap = (dual - tgt_f * 0.96).max(500.0);
+            let alpha = step_scale * gap / norm2;
+            for b in 0..mb {
+                let nv = lam[b] + alpha * subg[b];
+                lam[b] = if nv > 0.0 { nv } else { 0.0 };
+            }
+            step_scale *= 0.86;
         }
     }
     true

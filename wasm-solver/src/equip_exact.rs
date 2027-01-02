@@ -623,6 +623,16 @@ pub(crate) fn optimize_equips_exact_joint(
     q_nodes: i32,
     p_scratch: &mut [i32],
 ) -> Option<FullTeamEval> {
+    optimize_equips_exact_joint_ex(state, cur_ev, q_nodes, p_scratch, None)
+}
+
+pub(crate) fn optimize_equips_exact_joint_ex(
+    state: &SolverState,
+    cur_ev: &FullTeamEval,
+    q_nodes: i32,
+    p_scratch: &mut [i32],
+    whitelist_per_chef: Option<&[Vec<i32>; 3]>,
+) -> Option<FullTeamEval> {
     if !state.cfg.enable_equip || state.equips.is_empty() {
         return None;
     }
@@ -1039,9 +1049,18 @@ pub(crate) fn optimize_equips_exact_joint(
             // Always score no-equip (-1)
             eval_and_insert(-1, 99, coupled_base[k]);
 
-            // Scan ALL 462 equips with exact zero-loss relevance filter!
+            // Scan ALL 462 equips (or GPU-screened whitelist + force-keep when provided) with zero-loss relevance filter!
             let cur_eid = cur_ev.equip_ids[k];
+            let wl_k: Option<&[i32]> = whitelist_per_chef.and_then(|wl| {
+                let s = wl[k].as_slice();
+                if s.is_empty() || s.contains(&-999) { None } else { Some(s) }
+            });
             for (eq_idx, eq) in state.equips.iter().enumerate() {
+                if let Some(wl) = wl_k {
+                    if eq.id != cur_eid && !wl.contains(&eq.id) {
+                        continue;
+                    }
+                }
                 let has_price_hit = eq.always_relevant
                     || (eq.price_tech_mask & dish_skill_mask[k]) != 0
                     || (eq.flavor_mask & dish_flavor_mask[k]) != 0
@@ -1187,4 +1206,225 @@ pub(crate) fn optimize_equips_exact_joint(
     }
 
     best_out
+}
+
+/// Export flat GPU evaluation items for Stage 4 batch 462-equip & disk screening.
+/// Pure max-rank equips go to WebGPU (20 u32s/item); any sub-max-rank or PerRank equip is
+/// placed directly into `force_keep` so CPU verifies it with 100% zero-loss exactness!
+/// Binary layout returned as Vec<u32>:
+///   [0] = n_items
+///   [1] = n_cond_triples
+///   [2] = fk_len_0, [3] = fk_len_1, [4] = fk_len_2
+///   then `evals` (n_items * 20 u32)
+///   then `meta` (n_items * 2 u32: [chef_slot_k, equip_id])
+///   then `cond_triples` (n_cond_triples * 3 u32 f32-bits)
+///   then `force_keep_0` (i32 bits), `force_keep_1`, `force_keep_2`
+pub fn export_equip_disk_gpu_items_for_team(
+    state: &SolverState,
+    team: [usize; 3],
+    rec9: [usize; 9],
+    qty9: [i32; 9],
+    cur_eq_ids: [i32; 3],
+    ux: [u8; 3],
+    usuit: [Option<u8>; 3],
+) -> Vec<u32> {
+    if !state.cfg.enable_equip || state.equips.is_empty() {
+        return vec![0, 0, 1, 1, 1, (-999i32) as u32, (-999i32) as u32, (-999i32) as u32];
+    }
+    let [c0, c1, c2] = team;
+    let ch3 = [&state.chefs[c0], &state.chefs[c1], &state.chefs[c2]];
+    let recipes = &state.recipes;
+    let r_cnt = recipes.r_count;
+    let enable_disk = state.cfg.enable_disk_amber;
+    let enable_cond = state.cfg.enable_condiment && state.cond_k > 0;
+
+    let has_ppr = [
+        state.cfg.enable_full_auras && ch3[0].partial_per_rank_len > 0,
+        state.cfg.enable_full_auras && ch3[1].partial_per_rank_len > 0,
+        state.cfg.enable_full_auras && ch3[2].partial_per_rank_len > 0,
+    ];
+    let has_spr = [
+        ch3[0].self_per_rank_len > 0,
+        ch3[1].self_per_rank_len > 0,
+        ch3[2].self_per_rank_len > 0,
+    ];
+
+    let (coupled_base, _) = compute_exact_ses_for_team(state, team, &rec9, cur_eq_ids);
+
+    let mut evals: Vec<u32> = Vec::with_capacity(600 * 20);
+    let mut meta: Vec<u32> = Vec::with_capacity(600 * 2);
+    let mut cond_triples: Vec<u32> = Vec::with_capacity(48 * 3);
+    let mut fk: [Vec<i32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+    let any_ppr = has_ppr[0] || has_ppr[1] || has_ppr[2];
+
+    for k in 0..3 {
+        if any_ppr || has_spr[k] {
+            fk[k].push(-999);
+            continue;
+        }
+        let r0 = rec9[k * 3];
+        let r1 = rec9[k * 3 + 1];
+        let r2 = rec9[k * 3 + 2];
+        let recs3 = [r0, r1, r2];
+        let q3 = [qty9[k * 3], qty9[k * 3 + 1], qty9[k * 3 + 2]];
+        if q3[0] <= 0 || q3[1] <= 0 || q3[2] <= 0 {
+            fk[k].push(-999);
+            continue;
+        }
+        let dish_skill_mask = recipes.skill_mask[r0] | recipes.skill_mask[r1] | recipes.skill_mask[r2];
+        let mut dish_flavor_mask = 0u8;
+        for &r in &recs3 {
+            let fl = recipes.flavor_idx[r];
+            if fl < 6 { dish_flavor_mask |= 1u8 << fl; }
+        }
+        let dish_tag_mask = recipes.tag_mask[r0] | recipes.tag_mask[r1] | recipes.tag_mask[r2];
+        let dish_rarity_mask = (1u8 << recipes.rarity[r0]) | (1u8 << recipes.rarity[r1]) | (1u8 << recipes.rarity[r2]);
+
+        let max_lv = ch3[k].disk_max_level;
+        let extra_lv = ch3[k].amber_level_bonus;
+        let mut adj_slots = [0u8; 4];
+        let mut adj_len = 0usize;
+        let mut rem = ux[k];
+        for &col in &ch3[k].disk_slots {
+            if col == 2 && rem > 0 { rem -= 1; continue; }
+            adj_slots[adj_len] = col;
+            adj_len += 1;
+        }
+        if rem == 0 { adj_slots[adj_len] = 0; adj_len += 1; }
+        let slots_p = (adj_slots[0] as u32)
+            | ((adj_slots[1] as u32) << 8)
+            | ((adj_slots[2] as u32) << 16)
+            | ((adj_slots[3] as u32) << 24);
+
+        let suit_policy_enc: u32 = if enable_disk && ux[k] > 0 && usuit[k] == Some(SUIT_ENHANCE) {
+            let non_enh_bon = (ux[k] as i32) * ((max_lv + extra_lv) as i32);
+            let mut needs_enh = false;
+            for d in 0..3 {
+                let r = recs3[d];
+                let rar = recipes.rarity[r] as usize;
+                let cap_no_enh = recipes.base_cap[r]
+                    + coupled_base[k].self_max_limit[rar] as i32
+                    + non_enh_bon;
+                if q3[d] > cap_no_enh { needs_enh = true; break; }
+            }
+            if needs_enh { SUIT_ENHANCE as u32 } else { 255u32 }
+        } else {
+            255u32
+        };
+
+        let base_eff_t = EffectiveChefTech::from(ch3[k], &coupled_base[k]);
+        let br0 = quality_ratio_fast(&base_eff_t, recipes, r0);
+        let br1 = quality_ratio_fast(&base_eff_t, recipes, r1);
+        let br2 = quality_ratio_fast(&base_eff_t, recipes, r2);
+        let all_max_rank_base = br0 >= 5 && br1 >= 5 && br2 >= 5;
+
+        let cond_start = (cond_triples.len() / 3) as u32;
+        if enable_cond {
+            for cid in 0..state.cond_k {
+                let off = cid * r_cnt;
+                let b0 = state.cond_bonus[off + r0] as f32;
+                let b1 = state.cond_bonus[off + r1] as f32;
+                let b2 = state.cond_bonus[off + r2] as f32;
+                if b0 > 0.0 || b1 > 0.0 || b2 > 0.0 {
+                    cond_triples.push(b0.to_bits());
+                    cond_triples.push(b1.to_bits());
+                    cond_triples.push(b2.to_bits());
+                }
+            }
+        }
+        let cond_len = (cond_triples.len() / 3) as u32 - cond_start;
+        let flags_byte = (if enable_disk { 1u32 } else { 0u32 }) | (if enable_cond { 2u32 } else { 0u32 });
+        let base_lv = (max_lv + extra_lv).max(1) as u32;
+        let sl_meta = (adj_len as u32) | (base_lv << 8) | (suit_policy_enc << 16) | (flags_byte << 24);
+
+        let cur_eid = cur_eq_ids[k];
+        if cur_eid >= 0 {
+            fk[k].push(cur_eid);
+        }
+
+        for (eq_idx, eq) in state.equips.iter().enumerate() {
+            let has_price_hit = eq.always_relevant
+                || (eq.price_tech_mask & dish_skill_mask) != 0
+                || (eq.flavor_mask & dish_flavor_mask) != 0
+                || (eq.tag_mask & dish_tag_mask) != 0
+                || (eq.rarity_mask & dish_rarity_mask) != 0;
+            let has_useful_tech = (eq.tech_op_mask & dish_skill_mask) != 0 && !all_max_rank_base;
+            if !has_price_hit && !has_useful_tech && eq.id != cur_eid {
+                continue;
+            }
+            let se = apply_equip_ops(state, &coupled_base[k], ch3[k], eq_idx);
+            let eff_t = EffectiveChefTech::from(ch3[k], &se);
+            let mut rat = [0usize; 3];
+            let mut sub_max = false;
+            let mut playable = true;
+            for d in 0..3 {
+                let r = quality_ratio_fast(&eff_t, recipes, recs3[d]);
+                rat[d] = r;
+                if r == 0 { playable = false; }
+                if r < 5 { sub_max = true; }
+            }
+            // Any equip with sub-max rank dish could benefit from skill ambers / 全技法 suit -> force_keep on CPU (100% zero-loss!)
+            if !playable || sub_max {
+                if !fk[k].contains(&eq.id) {
+                    fk[k].push(eq.id);
+                }
+                continue;
+            }
+            let mut eb = [0.0f32; 3];
+            let mut bm = [0.0f32; 3];
+            for d in 0..3 {
+                let (_, e_b, m, _) = crate::price::cal_price_base_mult_with_ratio_extra(
+                    ch3[k], &se, recipes, recs3[d], q3[d], rat[d], 0.0,
+                );
+                eb[d] = e_b as f32;
+                bm[d] = m as f32;
+            }
+            evals.push(eb[0].to_bits());
+            evals.push(eb[1].to_bits());
+            evals.push(eb[2].to_bits());
+            evals.push(bm[0].to_bits());
+            evals.push(bm[1].to_bits());
+            evals.push(bm[2].to_bits());
+            evals.push(q3[0] as u32);
+            evals.push(q3[1] as u32);
+            evals.push(q3[2] as u32);
+            for d in 0..3 {
+                let r = recs3[d];
+                let dm = (recipes.skill_mask[r] as u32)
+                    | ((recipes.flavor_idx[r] as u32) << 8)
+                    | ((recipes.rarity[r] as u32) << 16)
+                    | ((rat[d] as u32) << 24);
+                evals.push(dm);
+            }
+            evals.push(slots_p);
+            evals.push(sl_meta);
+            evals.push(0);
+            evals.push(0);
+            evals.push(0);
+            evals.push(cond_start);
+            evals.push(cond_len);
+            evals.push(0);
+            meta.push(k as u32);
+            meta.push(eq.id as u32);
+        }
+    }
+
+    let n_items = (meta.len() / 2) as u32;
+    let n_ct = (cond_triples.len() / 3) as u32;
+    let mut out = Vec::with_capacity(5 + evals.len() + meta.len() + cond_triples.len() + fk[0].len() + fk[1].len() + fk[2].len());
+    out.push(n_items);
+    out.push(n_ct);
+    out.push(fk[0].len() as u32);
+    out.push(fk[1].len() as u32);
+    out.push(fk[2].len() as u32);
+    out.extend_from_slice(&evals);
+    out.extend_from_slice(&meta);
+    out.extend_from_slice(&cond_triples);
+    for k in 0..3 {
+        for &eid in &fk[k] {
+            out.push(eid as u32);
+        }
+    }
+    out
 }

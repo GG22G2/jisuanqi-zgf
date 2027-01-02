@@ -110,6 +110,7 @@ pub struct DiskResult {
     pub any_sub_max_rank: bool,
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn eval_price_amber_gain_per_dish(
     amber: &PriceAmber,
@@ -227,11 +228,92 @@ pub fn optimize_disk_for_single_chef_ex(
         _ => &[SUIT_RANK, SUIT_ALL_SKILL, SUIT_ENHANCE],
     };
 
+    // Precompute per-dish static masks and pre-filter relevant price ambers ONCE across all suits & skill amber combos!
+    let sm3 = [
+        recipes.skill_mask[recs3[0]],
+        recipes.skill_mask[recs3[1]],
+        recipes.skill_mask[recs3[2]],
+    ];
+    let fl3 = [
+        recipes.flavor_idx[recs3[0]],
+        recipes.flavor_idx[recs3[1]],
+        recipes.flavor_idx[recs3[2]],
+    ];
+    let rar3 = [
+        recipes.rarity[recs3[0]],
+        recipes.rarity[recs3[1]],
+        recipes.rarity[recs3[2]],
+    ];
+    let dish_tech_mask = sm3[0] | sm3[1] | sm3[2];
+
+    // Compact relevant price-amber table per color (1..=3): stores (amber_id, base_pct3[3], amp_cnt3[3])
+    // where for any eff_lv, pct_d = base_pct3[d] + amp_cnt3[d] * (eff_lv - 1) * 0.01 (100% bit-exact!)
+    #[derive(Copy, Clone)]
+    struct RelPriceAmber {
+        amber_id: u16,
+        base_val3: [f64; 3],
+        amp3: [f64; 3],
+    }
+    let mut rel_pa = [[RelPriceAmber { amber_id: AMBER_ID_NONE, base_val3: [0.0; 3], amp3: [0.0; 3] }; 32]; 4];
+    let mut rel_pa_len = [0usize; 4];
+
+    for color in 1..=3usize {
+        let mut cnt = 0usize;
+        for amb in &price_ambers[color] {
+            let mut bv = [0.0f64; 3];
+            let mut av = [0.0f64; 3];
+            let mut any_hit = false;
+            for e in 0..(amb.eff_cnt as usize) {
+                let kind = amb.eff_kind[e];
+                let mask = amb.eff_mask[e];
+                let ev = amb.eff_val[e];
+                let am = amb.amp;
+                for d in 0..3 {
+                    let hit = match kind {
+                        0 => (sm3[d] & mask) != 0,
+                        1 => fl3[d] < 6 && ((1u8 << fl3[d]) & mask) != 0,
+                        2 => rar3[d] <= 5 && ((1u8 << rar3[d]) & mask) != 0,
+                        _ => false,
+                    };
+                    if hit {
+                        bv[d] += ev;
+                        av[d] += am;
+                        any_hit = true;
+                    }
+                }
+            }
+            if any_hit && cnt < 32 {
+                rel_pa[color][cnt] = RelPriceAmber { amber_id: amb.amber_id, base_val3: bv, amp3: av };
+                cnt += 1;
+            }
+        }
+        rel_pa_len[color] = cnt;
+    }
+
+    // Precompute relevant red/wild slots and relevant skill ambers ONCE
+    let mut rw_slots = [0usize; 4];
+    let mut rw_len = 0usize;
+    for s in 0..slot_len {
+        if slot_colors[s] == 1 || slot_colors[s] == 0 {
+            rw_slots[rw_len] = s;
+            rw_len += 1;
+        }
+    }
+    let mut rel_sa = [0usize; 32];
+    let mut rel_sa_len = 0usize;
+    for (a, sa) in skill_ambers.iter().enumerate() {
+        if (sa.tech_mask & dish_tech_mask) != 0 && rel_sa_len < 32 {
+            rel_sa[rel_sa_len] = a;
+            rel_sa_len += 1;
+        }
+    }
+
     let mut best_res: Option<DiskResult> = None;
 
     for &suit_id in suit_list {
         let lv_bonus: i16 = if suit_id == SUIT_ENHANCE { 2 } else { 0 };
         let eff_lv = max_level + lv_bonus + extra_level_bonus;
+        let lv_m1 = (eff_lv - 1) as f64;
 
         let mut se_suit = *chef_se;
         if suit_id == SUIT_RANK {
@@ -244,55 +326,41 @@ pub fn optimize_disk_for_single_chef_ex(
             }
         }
 
-        let score_with_skill_ambers = |skill_picks: &[(usize, usize)]| -> Option<DiskResult> {
-            let mut se_test = se_suit;
+        // Precompute exact pct3 for each relevant price amber at this suit's eff_lv ONCE!
+        let mut pa_pct = [[[0.0f64; 3]; 32]; 4];
+        for color in 1..=3usize {
+            let n = rel_pa_len[color];
+            for i in 0..n {
+                let rp = &rel_pa[color][i];
+                pa_pct[color][i] = [
+                    (rp.base_val3[0] + rp.amp3[0] * lv_m1) / 100.0,
+                    (rp.base_val3[1] + rp.amp3[1] * lv_m1) / 100.0,
+                    (rp.base_val3[2] + rp.amp3[2] * lv_m1) / 100.0,
+                ];
+            }
+        }
+
+        let eval_with_ratios = |skill_picks: &[(usize, usize)],
+                                se_test: &SkillEffect,
+                                eff_tech: EffectiveChefTech,
+                                ratios3: [usize; 3],
+                                any_sub_max_rank: bool|
+         -> Option<DiskResult> {
             let mut used_mask = [false; 4];
             let mut chosen_ids = [AMBER_ID_NONE; 4];
-            let lv_m1 = (eff_lv - 1) as f64;
-
             for &(s_idx, sa_idx) in skill_picks {
                 used_mask[s_idx] = true;
-                let sa = &skill_ambers[sa_idx];
-                chosen_ids[s_idx] = sa.amber_id;
-                for a in 0..6 {
-                    if (sa.tech_mask & (1 << a)) != 0 {
-                        se_test.tech_pct[a] += (sa.tech_val[a] + sa.amp * lv_m1) / 100.0;
-                    }
-                }
+                chosen_ids[s_idx] = skill_ambers[sa_idx].amber_id;
             }
 
-            let eff_tech = EffectiveChefTech::from(chef, &se_test);
             let mut base_total = 0i32;
             let mut base_scores3 = [0.0f64; 3];
             let mut eff_base3 = [0.0f64; 3];
             let mut base_mult3 = [0.0f64; 3];
-            let mut any_sub_max_rank = false;
-            let mut ratios3 = [0usize; 3];
 
             for d in 0..3 {
-                let ratio = quality_ratio_fast(&eff_tech, recipes, recs3[d]);
-                if ratio == 0 {
-                    return None;
-                }
-                ratios3[d] = ratio;
-                if ratio < 5 {
-                    any_sub_max_rank = true;
-                }
-            }
-            if let Some((req_tier, req_cnt)) = exact_per_rank {
-                let mut hit = 0i32;
-                for d in 0..3 {
-                    if ratios3[d] >= req_tier {
-                        hit += 1;
-                    }
-                }
-                if hit != req_cnt {
-                    return None;
-                }
-            }
-            for d in 0..3 {
                 let (sp, eff_base, mult, _) = cal_price_base_mult_with_ratio_extra(
-                    chef, &se_test, recipes, recs3[d], qty3[d], ratios3[d], 0.0,
+                    chef, se_test, recipes, recs3[d], qty3[d], ratios3[d], 0.0,
                 );
                 eff_base3[d] = eff_base;
                 base_mult3[d] = mult;
@@ -300,30 +368,22 @@ pub fn optimize_disk_for_single_chef_ex(
                 base_scores3[d] = eff_base * (qty3[d] as f64);
             }
 
-            // Fill remaining slots with best price amber matching slot color
             let mut best_gain = [0.0f64; 4];
             let mut best_idx = [usize::MAX; 4];
             let mut best_id = [AMBER_ID_NONE; 4];
 
             for color in 1..=3usize {
-                let list = &price_ambers[color];
+                let n = rel_pa_len[color];
                 let mut bg = 0.0f64;
                 let mut bi = usize::MAX;
                 let mut bid = AMBER_ID_NONE;
-                for (i, amb) in list.iter().enumerate() {
-                    let g = eval_price_amber_gain_per_dish(
-                        amb,
-                        eff_lv,
-                        recipes,
-                        recs3,
-                        &base_scores3,
-                        None,
-                        None,
-                    );
+                for i in 0..n {
+                    let p = &pa_pct[color][i];
+                    let g = base_scores3[0] * p[0] + base_scores3[1] * p[1] + base_scores3[2] * p[2];
                     if g > bg {
                         bg = g;
                         bi = i;
-                        bid = amb.amber_id;
+                        bid = rel_pa[color][i].amber_id;
                     }
                 }
                 best_gain[color] = bg;
@@ -331,7 +391,6 @@ pub fn optimize_disk_for_single_chef_ex(
                 best_id[color] = bid;
             }
 
-            // Best for wild slot (0): max across colors 1, 2, 3
             let mut best_wild_col = 1usize;
             if best_gain[2] > best_gain[best_wild_col] {
                 best_wild_col = 2;
@@ -350,19 +409,13 @@ pub fn optimize_disk_for_single_chef_ex(
                 chosen_ids[s] = best_id[src_col];
                 let ai = best_idx[src_col];
                 if ai != usize::MAX {
-                    eval_price_amber_gain_per_dish(
-                        &price_ambers[src_col][ai],
-                        eff_lv,
-                        recipes,
-                        recs3,
-                        &base_scores3,
-                        None,
-                        Some(&mut amber_pct3),
-                    );
+                    let p = &pa_pct[src_col][ai];
+                    amber_pct3[0] += p[0];
+                    amber_pct3[1] += p[1];
+                    amber_pct3[2] += p[2];
                 }
             }
 
-            // Exact buff-layer scoring: 1 mul + ceil per dish using cached (eff_base3, base_mult3)!
             let mut dish_totals3 = [0i32; 3];
             let mut mult_with_amber3 = [0.0f64; 3];
             for d in 0..3 {
@@ -391,95 +444,182 @@ pub fn optimize_disk_for_single_chef_ex(
             })
         };
 
-        let pure_res = score_with_skill_ambers(&[]);
-        let need_skill_test = match pure_res {
-            Some(ref pr) => {
-                if best_res.as_ref().map_or(true, |b| pr.total_score > b.total_score) {
-                    best_res = Some(*pr);
-                }
-                pr.any_sub_max_rank
+        // 0-skill-amber baseline for this suit
+        let pure_eff_tech = EffectiveChefTech::from(chef, &se_suit);
+        let mut pure_ratios = [0usize; 3];
+        let mut pure_playable = true;
+        let mut pure_sub_max = false;
+        for d in 0..3 {
+            let ratio = quality_ratio_fast(&pure_eff_tech, recipes, recs3[d]);
+            pure_ratios[d] = ratio;
+            if ratio == 0 {
+                pure_playable = false;
             }
-            None => true,
+            if ratio < 5 {
+                pure_sub_max = true;
+            }
+        }
+        let pure_meets_epr = if let Some((req_tier, req_cnt)) = exact_per_rank {
+            let mut hit = 0i32;
+            for d in 0..3 {
+                if pure_ratios[d] >= req_tier { hit += 1; }
+            }
+            hit == req_cnt
+        } else {
+            true
         };
-
-        if need_skill_test {
-            let mut rw_slots = [0usize; 4];
-            let mut rw_len = 0usize;
-            for s in 0..slot_len {
-                if slot_colors[s] == 1 || slot_colors[s] == 0 {
-                    rw_slots[rw_len] = s;
-                    rw_len += 1;
+        let pure_valid = pure_playable && pure_meets_epr;
+        if pure_valid {
+            if let Some(pr) = eval_with_ratios(&[], &se_suit, pure_eff_tech, pure_ratios, pure_sub_max) {
+                if best_res.as_ref().map_or(true, |b| pr.total_score > b.total_score) {
+                    best_res = Some(pr);
                 }
             }
-            if rw_len > 0 {
-                let s0 = rw_slots[0];
-                for a in 0..skill_ambers.len() {
-                    if let Some(r1) = score_with_skill_ambers(&[(s0, a)]) {
-                        if best_res.as_ref().map_or(true, |b| r1.total_score > b.total_score) {
-                            best_res = Some(r1);
+        }
+
+        let need_skill_test = !pure_valid || pure_sub_max;
+        if need_skill_test && rw_len > 0 && rel_sa_len > 0 {
+            // Compute exact per-axis maximum single-skill-amber tech_pct gain at this eff_lv
+            let mut max_sa_axis = [0.0f64; 6];
+            for idx in 0..rel_sa_len {
+                let sa = &skill_ambers[rel_sa[idx]];
+                for a in 0..6 {
+                    if (sa.tech_mask & (1 << a)) != 0 {
+                        let g = (sa.tech_val[a] + sa.amp * lv_m1) / 100.0;
+                        if g > max_sa_axis[a] {
+                            max_sa_axis[a] = g;
                         }
                     }
                 }
-                if rw_len >= 2 {
-                    let s1 = rw_slots[1];
-                    let dish_tech_mask = recipes.skill_mask[recs3[0]]
-                        | recipes.skill_mask[recs3[1]]
-                        | recipes.skill_mask[recs3[2]];
-                    let mut rel = [0usize; 32];
-                    let mut rel_len = 0usize;
-                    for (a, sa) in skill_ambers.iter().enumerate() {
-                        if (sa.tech_mask & dish_tech_mask) != 0 && rel_len < 32 {
-                            rel[rel_len] = a;
-                            rel_len += 1;
+            }
+
+            // Admissible upper-bound check: can `k_slots` best skill ambers promote ANY dish above `pure_ratios`?
+            let can_promote_with_k = |k_slots: usize| -> bool {
+                let mut ub_se = se_suit;
+                let kf = k_slots as f64;
+                for a in 0..6 {
+                    ub_se.tech_pct[a] += kf * max_sa_axis[a];
+                }
+                let ub_et = EffectiveChefTech::from(chef, &ub_se);
+                for d in 0..3 {
+                    if quality_ratio_fast(&ub_et, recipes, recs3[d]) > pure_ratios[d] {
+                        return true;
+                    }
+                }
+                false
+            };
+
+            // If even max_slots best skill ambers cannot promote ANY dish above pure_ratios, skip ALL skill amber loops (0-diff!)
+            let max_k = rw_len.min(3);
+            if !can_promote_with_k(max_k) {
+                continue;
+            }
+
+            // Helper: apply skill_picks, compute ratios3, skip immediately if dominated by pure_ratios (0-diff!)
+            let check_and_score = |skill_picks: &[(usize, usize)],
+                                   dom_ratios: Option<[usize; 3]>,
+                                   best_r: &mut Option<DiskResult>|
+             -> ([usize; 3], bool) {
+                let mut se_test = se_suit;
+                for &(_, sa_idx) in skill_picks {
+                    let sa = &skill_ambers[sa_idx];
+                    for a in 0..6 {
+                        if (sa.tech_mask & (1 << a)) != 0 {
+                            se_test.tech_pct[a] += (sa.tech_val[a] + sa.amp * lv_m1) / 100.0;
                         }
                     }
-                    if max_search {
-                        for ia in 0..rel_len {
-                            let a = rel[ia];
-                            for ib in ia..rel_len {
-                                let b = rel[ib];
-                                if let Some(r2) = score_with_skill_ambers(&[(s0, a), (s1, b)]) {
-                                    if best_res.as_ref().map_or(true, |br| r2.total_score > br.total_score) {
-                                        best_res = Some(r2);
-                                    }
+                }
+                let eff_tech = EffectiveChefTech::from(chef, &se_test);
+                let mut ratios3 = [0usize; 3];
+                let mut any_sub = false;
+                for d in 0..3 {
+                    let ratio = quality_ratio_fast(&eff_tech, recipes, recs3[d]);
+                    if ratio == 0 {
+                        return (ratios3, false);
+                    }
+                    ratios3[d] = ratio;
+                    if ratio < 5 {
+                        any_sub = true;
+                    }
+                }
+                if let Some((req_tier, req_cnt)) = exact_per_rank {
+                    let mut hit = 0i32;
+                    for d in 0..3 {
+                        if ratios3[d] >= req_tier { hit += 1; }
+                    }
+                    if hit != req_cnt {
+                        return (ratios3, false);
+                    }
+                }
+                // Zero-loss dominance pruning: skill ambers ONLY affect ratios3 (never price directly!).
+                // If ratios3 equals a strictly fewer-slot valid config (same prefix slots), occupying an extra
+                // price-amber slot is mathematically guaranteed <= that config!
+                if pure_valid && ratios3 == pure_ratios {
+                    return (ratios3, true);
+                }
+                if let Some(dr) = dom_ratios {
+                    if ratios3 == dr {
+                        return (ratios3, true);
+                    }
+                }
+                if let Some(res) = eval_with_ratios(skill_picks, &se_test, eff_tech, ratios3, any_sub) {
+                    if best_r.as_ref().map_or(true, |b| res.total_score > b.total_score) {
+                        *best_r = Some(res);
+                    }
+                }
+                (ratios3, true)
+            };
+
+            let s0 = rw_slots[0];
+            let mut r1_ratios = [[0usize; 3]; 32];
+            let mut r1_valid = [false; 32];
+            if can_promote_with_k(1) {
+                for ia in 0..rel_sa_len {
+                    let a = rel_sa[ia];
+                    let (r3, ok) = check_and_score(&[(s0, a)], None, &mut best_res);
+                    r1_ratios[ia] = r3;
+                    r1_valid[ia] = ok;
+                }
+            }
+
+            if rw_len >= 2 && can_promote_with_k(2) {
+                let s1 = rw_slots[1];
+                if max_search {
+                    for ia in 0..rel_sa_len {
+                        let a = rel_sa[ia];
+                        let dom = if r1_valid[ia] { Some(r1_ratios[ia]) } else { None };
+                        for ib in ia..rel_sa_len {
+                            let b = rel_sa[ib];
+                            check_and_score(&[(s0, a), (s1, b)], dom, &mut best_res);
+                        }
+                    }
+                } else {
+                    for ia in 0..rel_sa_len {
+                        let a = rel_sa[ia];
+                        let dom = if r1_valid[ia] { Some(r1_ratios[ia]) } else { None };
+                        check_and_score(&[(s0, a), (s1, a)], dom, &mut best_res);
+                    }
+                }
+
+                if max_search && rw_len >= 3 && best_res.as_ref().map_or(true, |br| br.any_sub_max_rank) && can_promote_with_k(3) {
+                    let s2 = rw_slots[2];
+                    if rel_sa_len <= 8 {
+                        for ia in 0..rel_sa_len {
+                            let a = rel_sa[ia];
+                            let dom = if r1_valid[ia] { Some(r1_ratios[ia]) } else { None };
+                            for ib in ia..rel_sa_len {
+                                let b = rel_sa[ib];
+                                for ic in ib..rel_sa_len {
+                                    let c = rel_sa[ic];
+                                    check_and_score(&[(s0, a), (s1, b), (s2, c)], dom, &mut best_res);
                                 }
                             }
                         }
                     } else {
-                        for a in 0..skill_ambers.len() {
-                            if let Some(r2) = score_with_skill_ambers(&[(s0, a), (s1, a)]) {
-                                if best_res.as_ref().map_or(true, |b| r2.total_score > b.total_score) {
-                                    best_res = Some(r2);
-                                }
-                            }
-                        }
-                    }
-                    if max_search && rw_len >= 3 && best_res.as_ref().map_or(true, |br| br.any_sub_max_rank) {
-                        let s2 = rw_slots[2];
-                        if rel_len <= 8 {
-                            for ia in 0..rel_len {
-                                let a = rel[ia];
-                                for ib in ia..rel_len {
-                                    let b = rel[ib];
-                                    for ic in ib..rel_len {
-                                        let c = rel[ic];
-                                        if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, b), (s2, c)]) {
-                                            if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
-                                                best_res = Some(r3);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            for ia in 0..rel_len {
-                                let a = rel[ia];
-                                if let Some(r3) = score_with_skill_ambers(&[(s0, a), (s1, a), (s2, a)]) {
-                                    if best_res.as_ref().map_or(true, |br| r3.total_score > br.total_score) {
-                                        best_res = Some(r3);
-                                    }
-                                }
-                            }
+                        for ia in 0..rel_sa_len {
+                            let a = rel_sa[ia];
+                            let dom = if r1_valid[ia] { Some(r1_ratios[ia]) } else { None };
+                            check_and_score(&[(s0, a), (s1, a), (s2, a)], dom, &mut best_res);
                         }
                     }
                 }

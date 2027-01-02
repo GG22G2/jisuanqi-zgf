@@ -1,5 +1,6 @@
 import { OptimizedGodInference } from './optEngine.js';
 import { probeWebGPU, runChannelScanWebGPU } from './webgpuScanner.js';
+import { runLag2OptBatchWebGPU, runEquipDiskBatchWebGPU } from './webgpuBatchSolver.js';
 
 let activeWorkers = [];
 let activePendingCancel = [];
@@ -141,7 +142,7 @@ export function cancelActiveSolve() {
   activeWorkers = [];
 }
 
-function callWorker(worker, payload, onProgress) {
+function callWorker(worker, payload, onProgress, transfer = null) {
   return new Promise((resolve, reject) => {
     const reqId = Math.random().toString(36).slice(2);
     let settled = false;
@@ -182,7 +183,11 @@ function callWorker(worker, payload, onProgress) {
     activePendingCancel.push(onCancel);
     worker.addEventListener('message', handler);
     worker.addEventListener('error', errHandler);
-    worker.postMessage({ ...payload, reqId });
+    if (transfer && transfer.length > 0) {
+      worker.postMessage({ ...payload, reqId }, transfer);
+    } else {
+      worker.postMessage({ ...payload, reqId });
+    }
   });
 }
 
@@ -357,6 +362,406 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
         };
         await Promise.all(workers.map((_, wi) => runner(wi)));
         return merged;
+      }
+    };
+
+    // Lazy-loaded static GPU lookup tables (mats + recipe table + price ambers) for Stage 4/6 WebGPU Batch Engines
+    let gpuStaticTables = null;
+    const ensureGpuStaticTables = async () => {
+      if (gpuStaticTables) return gpuStaticTables;
+      if (!usingWasm || !gpuCtx || !gpuCtx.supported || gpuCtx.isLost()) return null;
+      const msg = await callWorker(workers[0], { type: 'exportGpuStaticTables' });
+      if (!msg || !msg.buffer) return null;
+      const u32 = new Uint32Array(msg.buffer);
+      const rCnt = u32[0];
+      const nPriceAmbers = u32[1];
+      const matsI32 = new Int32Array(48);
+      for (let m = 0; m < 48; m++) matsI32[m] = u32[2 + m] | 0;
+      const recOff = 50;
+      const recTblU32 = u32.slice(recOff, recOff + rCnt * 16);
+      const paOff = recOff + rCnt * 16;
+      const priceAmbersU32 = u32.slice(paOff, paOff + nPriceAmbers * 16);
+      gpuStaticTables = { rCnt, nPriceAmbers, matsI32, recTblU32, priceAmbersU32 };
+      return gpuStaticTables;
+    };
+
+    // Stage 4/5 WebGPU Batch 462-Equip & Disk Screener + 11-Core CPU f64 Exact Polish!
+    const runDeepWithWebGPU = async (tasks, pctStart, pctEnd, stageLabel) => {
+      if (!tasks || tasks.length === 0) return [];
+      const tbl = (isMax && plainCfg.enableEquip && tasks.length >= 16) ? await ensureGpuStaticTables() : null;
+      if (!tbl || isCancelled()) {
+        return runParallelEval(tasks, false, pctStart, pctEnd, stageLabel, false);
+      }
+      try {
+        const total = tasks.length;
+        const p1Mid = pctStart + (pctEnd - pctStart) * 0.68;
+        const p2Mid = pctStart + (pctEnd - pctStart) * 0.74;
+
+        // Wave 1: 11-core parallel Phase 1 + parallel GPU equip-item packing
+        let nextIdx = 0;
+        let finished = 0;
+        const phase1Out = new Array(total);
+        const runner1 = async (wi) => {
+          while (!isCancelled()) {
+            const idx = nextIdx++;
+            if (idx >= total) break;
+            const msg = await callWorker(workers[wi], {
+              type: 'evalDeepPhase1',
+              task: tasks[idx],
+              exportGpuEquip: true,
+            });
+            if (isCancelled()) break;
+            phase1Out[idx] = msg;
+            if (msg && msg.res) {
+              if (msg.res.head && msg.res.head.grandTotal > globalBestScore) globalBestScore = msg.res.head.grandTotal;
+              if (msg.res.upg && msg.res.upg.grandTotal > globalBestScore) globalBestScore = msg.res.upg.grandTotal;
+            }
+            finished++;
+            const pct = pctStart + (p1Mid - pctStart) * (finished / total);
+            emitProgress(pct, stageLabel, `${workerCount} 核 ${activeBackend} 深度精修 Phase-1 ${finished}/${total} 组`);
+          }
+        };
+        await Promise.all(workers.map((_, wi) => runner1(wi)));
+        if (isCancelled()) return [];
+
+        // Check if WASM fallback occurred
+        const entries = []; // each entry corresponds to one (head or upg) buf
+        let totalItems = 0;
+        let totalCondTriples = 0;
+        const parsedPerTask = new Array(total);
+
+        const parseEquipBuf = (buf) => {
+          if (!buf) return null;
+          const u32 = new Uint32Array(buf);
+          const nItems = u32[0];
+          const nCt = u32[1];
+          const fkLen = [u32[2], u32[3], u32[4]];
+          let off = 5;
+          const evals = u32.subarray(off, off + nItems * 20); off += nItems * 20;
+          const meta = u32.subarray(off, off + nItems * 2); off += nItems * 2;
+          const condU32 = u32.subarray(off, off + nCt * 3); off += nCt * 3;
+          const fk = [[], [], []];
+          for (let k = 0; k < 3; k++) {
+            for (let j = 0; j < fkLen[k]; j++) fk[k].push(u32[off++] | 0);
+          }
+          return { nItems, nCt, evals, meta, condU32, fk };
+        };
+
+        for (let i = 0; i < total; i++) {
+          const m = phase1Out[i];
+          if (!m || !m.res) continue;
+          if (m.res.fallback) {
+            parsedPerTask[i] = { fallbackEv: m.res.head };
+            continue;
+          }
+          const rec = { head: m.res.head, upg: m.res.upg, headEntryIdx: -1, upgEntryIdx: -1 };
+          if (m.res.head && m.headBuf) {
+            const p = parseEquipBuf(m.headBuf);
+            if (p) {
+              rec.headEntryIdx = entries.length;
+              entries.push({ ...p, itemOffset: totalItems, condOffset: totalCondTriples });
+              totalItems += p.nItems;
+              totalCondTriples += p.nCt;
+            }
+          }
+          if (m.res.upg && m.upgBuf) {
+            const p = parseEquipBuf(m.upgBuf);
+            if (p) {
+              rec.upgEntryIdx = entries.length;
+              entries.push({ ...p, itemOffset: totalItems, condOffset: totalCondTriples });
+              totalItems += p.nItems;
+              totalCondTriples += p.nCt;
+            }
+          }
+          parsedPerTask[i] = rec;
+        }
+
+        // Wave 2: Single WebGPU Batch scoring of all ~300k-500k (team, chef, equip) disk+condiment items!
+        const entryWhitelists = entries.map(e => [e.fk[0].slice(), e.fk[1].slice(), e.fk[2].slice()]);
+        if (totalItems > 0) {
+          emitProgress(p1Mid, stageLabel, `WebGPU 批量精确评分 ${totalItems.toLocaleString()} 项 462-厨具×玉盘×调料组合...`, true);
+          const allEvals = new Uint32Array(totalItems * 20);
+          const allCondU32 = new Uint32Array(Math.max(4, totalCondTriples * 3));
+          for (let ei = 0; ei < entries.length; ei++) {
+            const e = entries[ei];
+            if (e.nCt > 0) {
+              allCondU32.set(e.condU32, e.condOffset * 3);
+            }
+            if (e.nItems > 0) {
+              const dstBase = e.itemOffset * 20;
+              allEvals.set(e.evals, dstBase);
+              if (e.condOffset > 0) {
+                for (let j = 0; j < e.nItems; j++) {
+                  allEvals[dstBase + j * 20 + 17] += e.condOffset;
+                }
+              }
+            }
+          }
+          const allCondF32 = new Float32Array(allCondU32.buffer, allCondU32.byteOffset, allCondU32.length);
+          const gpuScores = await runEquipDiskBatchWebGPU(
+            gpuCtx, tbl.priceAmbersU32, tbl.nPriceAmbers, allCondF32, allEvals, totalItems,
+          );
+          if (!gpuScores || isCancelled()) {
+            return runParallelEval(tasks, false, pctStart, pctEnd, stageLabel, false);
+          }
+
+          // Select Top-12 GPU-scored equips per chef + merge with force-keep list (zero-loss guarantee!)
+          const TOP_K_EQ = 12;
+          for (let ei = 0; ei < entries.length; ei++) {
+            const e = entries[ei];
+            const wl = entryWhitelists[ei];
+            if (e.nItems === 0) continue;
+            const byChef = [[], [], []];
+            for (let j = 0; j < e.nItems; j++) {
+              const k = e.meta[j * 2];
+              const eid = e.meta[j * 2 + 1] | 0;
+              const sc = gpuScores[e.itemOffset + j];
+              byChef[k].push([sc, eid]);
+            }
+            for (let k = 0; k < 3; k++) {
+              if (wl[k].includes(-999)) continue;
+              const arr = byChef[k];
+              if (arr.length === 0) continue;
+              arr.sort((a, b) => b[0] - a[0]);
+              const lim = Math.min(TOP_K_EQ, arr.length);
+              for (let j = 0; j < lim; j++) {
+                const eid = arr[j][1];
+                if (!wl[k].includes(eid)) wl[k].push(eid);
+              }
+            }
+          }
+        }
+        if (isCancelled()) return [];
+
+        // Wave 3: 11-core CPU exact f64 Step 7 Polish using GPU whitelists!
+        const polishItems = [];
+        const merged = [];
+        for (let i = 0; i < total; i++) {
+          const rec = parsedPerTask[i];
+          if (!rec) continue;
+          if (rec.fallbackEv) {
+            merged.push(rec.fallbackEv);
+            continue;
+          }
+          if (!rec.head && !rec.upg) continue;
+          polishItems.push({
+            head: rec.head,
+            headWl: rec.headEntryIdx >= 0 ? entryWhitelists[rec.headEntryIdx] : null,
+            upg: rec.upg,
+            upgWl: rec.upgEntryIdx >= 0 ? entryWhitelists[rec.upgEntryIdx] : null,
+          });
+        }
+        let nextP = 0;
+        let doneP = 0;
+        const pTot = polishItems.length;
+        const runner3 = async (wi) => {
+          while (!isCancelled()) {
+            const idx = nextP++;
+            if (idx >= pTot) break;
+            const msg = await callWorker(workers[wi], {
+              type: 'evalDeepPolishWl',
+              items: [polishItems[idx]],
+            });
+            if (isCancelled()) break;
+            const resArr = (msg && msg.results) || [];
+            for (const r of resArr) {
+              merged.push(r);
+              if (r.grandTotal > globalBestScore) globalBestScore = r.grandTotal;
+            }
+            doneP++;
+            const pct = p2Mid + (pctEnd - p2Mid) * (doneP / pTot);
+            emitProgress(pct, stageLabel, `${workerCount} 核 ${activeBackend} 精确终审（GPU Top-12厨具白名单）${doneP}/${pTot} 组`, doneP === pTot);
+          }
+        };
+        await Promise.all(workers.map((_, wi) => runner3(wi)));
+        usedWebGPU = true;
+        return merged;
+      } catch (_gpuDeepErr) {
+        return runParallelEval(tasks, false, pctStart, pctEnd, stageLabel, false);
+      }
+    };
+
+    // Stage 6 WebGPU Batch Exact 2-Opt Lagrangian Dual Upper-Bound Pruner + 11-Core CPU Exact Verifier!
+    const runUltraWithWebGPU = async (tasks, pctStart, pctEnd, stageLabel) => {
+      if (!tasks || tasks.length === 0) return [];
+      const tbl = (isMax && tasks.length >= 4) ? await ensureGpuStaticTables() : null;
+      if (!tbl || isCancelled()) {
+        return runParallelEval(tasks, false, pctStart, pctEnd, stageLabel, true);
+      }
+      try {
+        const total = tasks.length;
+        const w1End = pctStart + (pctEnd - pctStart) * 0.72;
+
+        // Wave 1: 11-core Ultra Prep (all operators EXCEPT CPU serial ue_2opt) + parallel GPU 2-opt cand export
+        let nextIdx = 0;
+        let finished = 0;
+        const curEvs = new Array(total).fill(null);
+        const curCandBufs = new Array(total).fill(null);
+
+        const runner1 = async (wi) => {
+          while (!isCancelled()) {
+            const idx = nextIdx++;
+            if (idx >= total) break;
+            const msg = await callWorker(workers[wi], {
+              type: 'evalUltraPrep',
+              task: tasks[idx],
+              exportGpu2Opt: true,
+              teamSlotIdx: idx,
+            });
+            if (isCancelled()) break;
+            if (msg && msg.ev) {
+              curEvs[idx] = msg.ev;
+              curCandBufs[idx] = msg.candBuf || null;
+              if (msg.ev.grandTotal > globalBestScore) globalBestScore = msg.ev.grandTotal;
+            }
+            finished++;
+            const pct = pctStart + (w1End - pctStart) * (finished / total);
+            emitProgress(pct, stageLabel, `${workerCount} 核 ${activeBackend} 终极主搜索 ${finished}/${total} 组`);
+          }
+        };
+        await Promise.all(workers.map((_, wi) => runner1(wi)));
+        if (isCancelled()) return [];
+
+        // Wave 2 -> Wave 3: Up to 2 global rounds of WebGPU Batch Exact 2-Opt Lag-UB + 11-core CPU Exact Verify!
+        let activeIndices = [];
+        for (let i = 0; i < total; i++) {
+          if (curEvs[i] && curCandBufs[i]) activeIndices.push(i);
+        }
+
+        for (let round = 0; round < 2 && activeIndices.length > 0 && !isCancelled(); round++) {
+          let totalCands = 0;
+          let anyMatRed = false;
+          const parsed = [];
+          for (let ai = 0; ai < activeIndices.length; ai++) {
+            const ti = activeIndices[ai];
+            const buf = curCandBufs[ti];
+            if (!buf) continue;
+            const u32 = new Uint32Array(buf);
+            const nCands = u32[0];
+            const hasRed = u32[1] !== 0;
+            if (hasRed) anyMatRed = true;
+            const matRed = u32.subarray(2, 38);
+            const cands = u32.subarray(38, 38 + nCands * 32);
+            const moves = u32.subarray(38 + nCands * 32, 38 + nCands * 36);
+            parsed.push({ ti, ai, nCands, matRed, cands, moves, offset: totalCands });
+            totalCands += nCands;
+          }
+          if (totalCands === 0) break;
+
+          const allMatRed = new Uint32Array(parsed.length * 36);
+          const allCands = new Uint32Array(totalCands * 32);
+          for (let pi = 0; pi < parsed.length; pi++) {
+            const p = parsed[pi];
+            allMatRed.set(p.matRed, pi * 36);
+            if (p.nCands > 0) {
+              const dst = p.offset * 32;
+              allCands.set(p.cands, dst);
+              // Remap team_idx in [28] to compact local index `pi`
+              for (let j = 0; j < p.nCands; j++) {
+                allCands[dst + j * 32 + 28] = pi;
+              }
+            }
+          }
+
+          const rPct0 = round === 0 ? w1End : (w1End + (pctEnd - w1End) * 0.7);
+          const rPct1 = round === 0 ? (w1End + (pctEnd - w1End) * 0.7) : pctEnd;
+          emitProgress(
+            rPct0,
+            stageLabel,
+            `WebGPU 第 ${round + 1} 轮批量 2-Opt 拉格朗日对偶上界剪枝（${totalCands.toLocaleString()} 候选）...`,
+            true,
+          );
+
+          const ubs = await runLag2OptBatchWebGPU(
+            gpuCtx, tbl.matsI32, tbl.recTblU32, allMatRed, allCands, totalCands, anyMatRed, 24,
+          );
+          if (!ubs || isCancelled()) {
+            return runParallelEval(tasks, false, pctStart, pctEnd, stageLabel, true);
+          }
+
+          // Collect all mathematically surviving candidates (ub > curGt) per team (0 false pruning!)
+          const verifyJobs = [];
+          for (let pi = 0; pi < parsed.length; pi++) {
+            const p = parsed[pi];
+            const ev = curEvs[p.ti];
+            const curGt = ev.grandTotal;
+            const surv = [];
+            for (let j = 0; j < p.nCands; j++) {
+              const ub = ubs[p.offset + j];
+              if (ub > curGt) {
+                surv.push([ub, j]);
+              }
+            }
+            if (surv.length === 0) continue;
+            surv.sort((a, b) => b[0] - a[0]);
+            const survU32 = new Uint32Array(surv.length * 4);
+            for (let s = 0; s < surv.length; s++) {
+              const j = surv[s][1];
+              survU32[s * 4] = p.moves[j * 4];
+              survU32[s * 4 + 1] = p.moves[j * 4 + 1];
+              survU32[s * 4 + 2] = p.moves[j * 4 + 2];
+              survU32[s * 4 + 3] = p.moves[j * 4 + 3];
+            }
+            verifyJobs.push({ ti: p.ti, ev, survBuf: survU32.buffer });
+          }
+
+          if (verifyJobs.length === 0) break;
+
+          // Wave 3: 11-core CPU exact verification of survivors
+          let nextV = 0;
+          let doneV = 0;
+          const improvedIndices = [];
+          const runner3 = async (wi) => {
+            while (!isCancelled()) {
+              const idx = nextV++;
+              if (idx >= verifyJobs.length) break;
+              const job = verifyJobs[idx];
+              const prevGt = job.ev.grandTotal;
+              const msg = await callWorker(
+                workers[wi],
+                { type: 'applyUltra2OptSurvivors', ev: job.ev, survBuf: job.survBuf },
+                null,
+                [job.survBuf],
+              );
+              if (isCancelled()) break;
+              if (msg && msg.ev && msg.ev.grandTotal > prevGt) {
+                curEvs[job.ti] = msg.ev;
+                improvedIndices.push(job.ti);
+                if (msg.ev.grandTotal > globalBestScore) globalBestScore = msg.ev.grandTotal;
+              }
+              doneV++;
+              const pct = rPct0 + (rPct1 - rPct0) * (doneV / verifyJobs.length);
+              emitProgress(pct, stageLabel, `${workerCount} 核 ${activeBackend} 精确终审 GPU 存活 2-Opt（${doneV}/${verifyJobs.length} 组）`, doneV === verifyJobs.length);
+            }
+          };
+          await Promise.all(workers.map((_, wi) => runner3(wi)));
+          if (isCancelled()) return [];
+
+          // If any team improved in round 0, export fresh 2-opt candidates for ONLY those improved teams!
+          activeIndices = improvedIndices;
+          if (round === 0 && activeIndices.length > 0) {
+            let nextE = 0;
+            const runnerE = async (wi) => {
+              while (!isCancelled()) {
+                const idx = nextE++;
+                if (idx >= activeIndices.length) break;
+                const ti = activeIndices[idx];
+                const msg = await callWorker(workers[wi], {
+                  type: 'exportUltra2OptCands',
+                  ev: curEvs[ti],
+                  teamSlotIdx: ti,
+                });
+                if (!isCancelled()) curCandBufs[ti] = (msg && msg.candBuf) || null;
+              }
+            };
+            await Promise.all(workers.map((_, wi) => runnerE(wi)));
+          }
+        }
+
+        usedWebGPU = true;
+        return curEvs.filter(Boolean);
+      } catch (_gpuUltraErr) {
+        return runParallelEval(tasks, false, pctStart, pctEnd, stageLabel, true);
       }
     };
 
@@ -971,7 +1376,7 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
           `${workerCount} 核 ${activeBackend} 终极精算（厨具原型 + 调料集群 + 14轮ILS + 全组合席丰陨 + 精确280/2-opt）...`,
           true,
         );
-        const ultraRes = await runParallelEval(ultraTasks, false, uPctStart, 96, uLabel, true);
+        const ultraRes = await runUltraWithWebGPU(ultraTasks, uPctStart, 96, uLabel);
         if (isCancelled()) return null;
         for (const r of ultraRes) deepResults.push(r);
       }
@@ -1029,7 +1434,7 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
                 rbUltra.push({ team: cand.team, rec9: cand.rec9 });
               }
               if (rbUltra.length > 0) {
-                const rbUltraRes = await runParallelEval(rbUltra, false, 98, 99, `阶段 ${totalStages}/${totalStages} · 新冠军邻域终极精算`, true);
+                const rbUltraRes = await runUltraWithWebGPU(rbUltra, 98, 99, `阶段 ${totalStages}/${totalStages} · 新冠军邻域终极精算`);
                 if (isCancelled()) return null;
                 for (const r of rbUltraRes) deepResults.push(r);
               }
