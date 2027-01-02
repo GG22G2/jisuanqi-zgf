@@ -116,9 +116,131 @@ fn df_is_nonzero(a: vec2<f32>) -> bool {
 fn df_gt_zero(a: vec2<f32>) -> bool {
   return (a.x > 0.0) || (a.x == 0.0 && a.y > 0.0);
 }
+
+fn get_bit_96(q0: u32, q1: u32, q2: u32, b: i32) -> u32 {
+  if (b < 0 || b >= 96) { return 0u; }
+  let ub = u32(b);
+  if (ub < 32u) { return (q0 >> ub) & 1u; }
+  if (ub < 64u) { return (q1 >> (ub - 32u)) & 1u; }
+  return (q2 >> (ub - 64u)) & 1u;
+}
+
+// Bit-exact IEEE-754 floor(f64(int_val) * f64(lo, hi) + 0.5) using overflow-free pure u32 arithmetic.
+// Guarantees 0-diff parity with Rust f64 even for large eff_base (>= 65536), tiny extra, and half-integer ties.
+fn mul_int_f64_round_u32(int_val: u32, lo: u32, hi: u32) -> i32 {
+  let raw_exp = (hi >> 20u) & 0x7FFu;
+  if (int_val == 0u || raw_exp == 0u) {
+    return 0;
+  }
+  let exp = i32(raw_exp) - 1023;
+  let a0 = int_val & 0xFFFFu;
+  let a1 = int_val >> 16u;
+  let m0 = lo & 0xFFFFu;
+  let m1 = lo >> 16u;
+  let m2 = hi & 0xFFFFu;
+  let m3 = ((hi >> 16u) & 0xFu) | 0x10u;
+
+  let p00 = a0 * m0;
+  let r0 = p00 & 0xFFFFu;
+  var c = p00 >> 16u;
+
+  let p01 = a0 * m1;
+  let p10 = a1 * m0;
+  let lo1 = (c & 0xFFFFu) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+  let r1 = lo1 & 0xFFFFu;
+  c = (c >> 16u) + (p01 >> 16u) + (p10 >> 16u) + (lo1 >> 16u);
+
+  let p02 = a0 * m2;
+  let p11 = a1 * m1;
+  let lo2 = (c & 0xFFFFu) + (p02 & 0xFFFFu) + (p11 & 0xFFFFu);
+  let r2 = lo2 & 0xFFFFu;
+  c = (c >> 16u) + (p02 >> 16u) + (p11 >> 16u) + (lo2 >> 16u);
+
+  let p03 = a0 * m3;
+  let p12 = a1 * m2;
+  let lo3 = (c & 0xFFFFu) + (p03 & 0xFFFFu) + (p12 & 0xFFFFu);
+  let r3 = lo3 & 0xFFFFu;
+  c = (c >> 16u) + (p03 >> 16u) + (p12 >> 16u) + (lo3 >> 16u);
+
+  let p13 = a1 * m3;
+  let lo4 = (c & 0xFFFFu) + (p13 & 0xFFFFu);
+  let r4 = lo4 & 0xFFFFu;
+  let r5 = (c >> 16u) + (p13 >> 16u) + (lo4 >> 16u);
+
+  var q0 = r0 | (r1 << 16u);
+  var q1 = r2 | (r3 << 16u);
+  var q2 = r4 | (r5 << 16u);
+
+  var msb: i32 = 0;
+  if (q2 != 0u) { msb = 64 + (31 - i32(countLeadingZeros(q2))); }
+  else if (q1 != 0u) { msb = 32 + (31 - i32(countLeadingZeros(q1))); }
+  else { msb = 31 - i32(countLeadingZeros(q0)); }
+
+  let drop = msb - 52;
+  if (drop > 0) {
+    let half = get_bit_96(q0, q1, q2, drop - 1);
+    var sticky: u32 = 0u;
+    if (drop > 1) {
+      let dm1 = u32(drop - 1);
+      if (dm1 <= 32u) {
+        let mask = select((1u << dm1) - 1u, 0xFFFFFFFFu, dm1 == 32u);
+        if ((q0 & mask) != 0u) { sticky = 1u; }
+      } else {
+        if (q0 != 0u) { sticky = 1u; }
+        let rem = dm1 - 32u;
+        let mask = select((1u << rem) - 1u, 0xFFFFFFFFu, rem == 32u);
+        if ((q1 & mask) != 0u) { sticky = 1u; }
+      }
+    }
+    let lsb = get_bit_96(q0, q1, q2, drop);
+    let round_up = (half != 0u) && ((sticky != 0u) || (lsb != 0u));
+    let ud = u32(drop);
+    if (ud < 32u) {
+      q0 = q0 & (~((1u << ud) - 1u));
+      if (round_up) {
+        let old0 = q0;
+        q0 = q0 + (1u << ud);
+        if (q0 < old0) {
+          let old1 = q1;
+          q1 = q1 + 1u;
+          if (q1 < old1) { q2 = q2 + 1u; }
+        }
+      }
+    } else {
+      q0 = 0u;
+      let d1 = ud - 32u;
+      q1 = q1 & (~((1u << d1) - 1u));
+      if (round_up) {
+        let old1 = q1;
+        q1 = q1 + (1u << d1);
+        if (q1 < old1) { q2 = q2 + 1u; }
+      }
+    }
+  }
+
+  let frac_bits = 52 - exp;
+  if (frac_bits <= 0) {
+    return i32(q0 << u32(-frac_bits));
+  }
+  if (frac_bits >= 96) {
+    return 0;
+  }
+  let round_half = get_bit_96(q0, q1, q2, frac_bits - 1);
+  let uf = u32(frac_bits);
+  var int_part: u32 = 0u;
+  if (uf < 32u) {
+    int_part = (q0 >> uf) | (q1 << (32u - uf));
+  } else if (uf < 64u) {
+    let f1 = uf - 32u;
+    int_part = select((q1 >> f1) | (q2 << (32u - f1)), q1, f1 == 0u);
+  } else {
+    int_part = q2 >> (uf - 64u);
+  }
+  return i32(int_part + round_half);
+}
 `;
 
-// 1ms IEEE-754 Double-Float integrity self-test shader:
+// 1ms IEEE-754 Double-Float + overflow-free u32 f64-round integrity self-test shader:
 // Verifies that the GPU driver does NOT reassociate Dekker/Knuth sums/splits.
 const SELF_TEST_WGSL = `
 ${WGSL_DF_LIB}
@@ -144,6 +266,11 @@ fn main() {
   let sum12 = df_add(DF_Q2, df_add(DF_Q2, DF_Q2));
   let p3 = df_mul(a, sum12);
   outp[3] = df_to_i32_ceil(df_sub(p3, DF_EPS));
+  // Test 5: verify dynamic two_sum(10000.0, -1e-9) preserves non-zero error term
+  let ts = two_sum(inp[0], inp[8]);
+  outp[4] = select(0, 1, ts.y != 0.0);
+  // Test 6: verify overflow-free mul_int_f64_round_u32(70000, 1.37) == 95900
+  outp[5] = mul_int_f64_round_u32(70000u, bitcast<u32>(inp[9]), bitcast<u32>(inp[10]));
 }
 `;
 
@@ -371,116 +498,13 @@ fn disk_rank_bonus_df(ratio: u32) -> vec2<f32> {
   return DF_ZERO;
 }
 
-fn get_bit_96(q0: u32, q1: u32, q2: u32, b: i32) -> u32 {
-  if (b < 0) { return 0u; }
-  let ub = u32(b);
-  if (ub < 32u) { return (q0 >> ub) & 1u; }
-  if (ub < 64u) { return (q1 >> (ub - 32u)) & 1u; }
-  return (q2 >> (ub - 64u)) & 1u;
-}
-
-// Bit-exact IEEE-754 floor(f64(int_val) * f64(lo, hi) + 0.5) using pure u32 arithmetic.
-// Guarantees 0-diff parity with Rust f64 even on exact half-integer boundaries (e.g. N.4999999999999995).
-fn mul_int_f64_round_u32(int_val: u32, lo: u32, hi: u32) -> i32 {
-  if (int_val == 0u || ((hi & 0x7FFFFFFFu) == 0u && lo == 0u)) {
-    return 0;
-  }
-  let exp = i32((hi >> 20u) & 0x7FFu) - 1023;
-  let a0 = int_val & 0xFFFFu;
-  let a1 = int_val >> 16u;
-  let m0 = lo & 0xFFFFu;
-  let m1 = lo >> 16u;
-  let m2 = hi & 0xFFFFu;
-  let m3 = ((hi >> 16u) & 0xFu) | 0x10u;
-
-  var c = a0 * m0;
-  let r0 = c & 0xFFFFu; c = c >> 16u;
-  c = c + a0 * m1 + a1 * m0;
-  let r1 = c & 0xFFFFu; c = c >> 16u;
-  c = c + a0 * m2 + a1 * m1;
-  let r2 = c & 0xFFFFu; c = c >> 16u;
-  c = c + a0 * m3 + a1 * m2;
-  let r3 = c & 0xFFFFu; c = c >> 16u;
-  c = c + a1 * m3;
-  let r4 = c & 0xFFFFu;
-  let r5 = c >> 16u;
-
-  var q0 = r0 | (r1 << 16u);
-  var q1 = r2 | (r3 << 16u);
-  var q2 = r4 | (r5 << 16u);
-
-  var msb: i32 = 0;
-  if (q2 != 0u) { msb = 64 + (31 - i32(countLeadingZeros(q2))); }
-  else if (q1 != 0u) { msb = 32 + (31 - i32(countLeadingZeros(q1))); }
-  else { msb = 31 - i32(countLeadingZeros(q0)); }
-
-  let drop = msb - 52;
-  if (drop > 0) {
-    let half = get_bit_96(q0, q1, q2, drop - 1);
-    var sticky: u32 = 0u;
-    if (drop > 1) {
-      let dm1 = u32(drop - 1);
-      if (dm1 <= 32u) {
-        let mask = select((1u << dm1) - 1u, 0xFFFFFFFFu, dm1 == 32u);
-        if ((q0 & mask) != 0u) { sticky = 1u; }
-      } else {
-        if (q0 != 0u) { sticky = 1u; }
-        let rem = dm1 - 32u;
-        let mask = select((1u << rem) - 1u, 0xFFFFFFFFu, rem == 32u);
-        if ((q1 & mask) != 0u) { sticky = 1u; }
-      }
-    }
-    let lsb = get_bit_96(q0, q1, q2, drop);
-    let round_up = (half != 0u) && ((sticky != 0u) || (lsb != 0u));
-    let ud = u32(drop);
-    if (ud < 32u) {
-      q0 = q0 & (~((1u << ud) - 1u));
-      if (round_up) {
-        let old0 = q0;
-        q0 = q0 + (1u << ud);
-        if (q0 < old0) {
-          let old1 = q1;
-          q1 = q1 + 1u;
-          if (q1 < old1) { q2 = q2 + 1u; }
-        }
-      }
-    } else {
-      q0 = 0u;
-      let d1 = ud - 32u;
-      q1 = q1 & (~((1u << d1) - 1u));
-      if (round_up) {
-        let old1 = q1;
-        q1 = q1 + (1u << d1);
-        if (q1 < old1) { q2 = q2 + 1u; }
-      }
-    }
-  }
-
-  let frac_bits = 52 - exp;
-  if (frac_bits <= 0) {
-    return i32(q0 << u32(-frac_bits));
-  }
-  let round_half = get_bit_96(q0, q1, q2, frac_bits - 1);
-  let uf = u32(frac_bits);
-  var int_part: u32 = 0u;
-  if (uf < 32u) {
-    int_part = (q0 >> uf) | (q1 << (32u - uf));
-  } else if (uf < 64u) {
-    let f1 = uf - 32u;
-    int_part = select((q1 >> f1) | (q2 << (32u - f1)), q1, f1 == 0u);
-  } else {
-    int_part = q2 >> (uf - 64u);
-  }
-  return i32(int_part + round_half);
-}
-
 fn compute_chef_top(
   chef_idx: u32,
   tm0: u32,
   tm1: u32,
   tm2: u32,
   slot: u32,
-  has_steam: bool,
+  ps_mask: u32,
   any_red: bool,
   out_ri: ptr<function, array<u32, 24>>,
   out_sp: ptr<function, array<i32, 24>>,
@@ -535,7 +559,7 @@ fn compute_chef_top(
           op_s = payload[ocb + 25u]; op_l = payload[ocb + 26u]; sc_i = 3;
         } else if (cat == 3u) {
           op_s = payload[ocb + 27u]; op_l = payload[ocb + 28u]; sc_i = 1;
-        } else if (has_steam) {
+        } else if (ps_mask != 0u) {
           op_s = payload[ocb + 29u]; op_l = payload[ocb + 30u]; sc_i = per_skill_scale;
         }
         for (var j: u32 = 0u; j < op_l; j = j + 1u) {
@@ -745,7 +769,7 @@ fn compute_chef_top(
     }
 
     var sp = sp0;
-    if (has_steam && (sm & 32u) != 0u) {
+    if (ps_mask != 0u && (sm & ps_mask) != 0u) {
       if (is_wide) {
         sp = sp0 + (sp0 >> 3u) + (sp0 >> 5u);
       } else {
@@ -812,7 +836,7 @@ fn eval_ordering(
   idx0: u32,
   idx1: u32,
   idx2: u32,
-  has_steam: bool,
+  ps_mask: u32,
   overflow_flag: ptr<function, bool>,
 ) -> i32 {
   let cb0 = P.chef_w + idx0 * 40u;
@@ -829,7 +853,7 @@ fn eval_ordering(
 
   // Single loop call prevents DXC 3x inlining explosion!
   for (var k: u32 = 0u; k < 3u; k = k + 1u) {
-    let lk = compute_chef_top(idxs[k], idx0, idx1, idx2, k, has_steam, any_red, &all_ri, &all_sp, &all_sml, overflow_flag);
+    let lk = compute_chef_top(idxs[k], idx0, idx1, idx2, k, ps_mask, any_red, &all_ri, &all_sp, &all_sml, overflow_flag);
     if (*overflow_flag || lk < 3u) { return 0; }
     lens[k] = lk;
   }
@@ -955,24 +979,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let f0 = payload[cb0 + 19u];
   let f1 = payload[cb1 + 19u];
   let f2 = payload[cb2 + 19u];
-  let has_next = ((f0 | f1 | f2) & 4u) != 0u;
-  let has_steam = ((f0 | f1 | f2) & 8u) != 0u;
+  let cnt_next = select(0u, 1u, (f0 & 4u) != 0u)
+    + select(0u, 1u, (f1 & 4u) != 0u)
+    + select(0u, 1u, (f2 & 4u) != 0u);
+  let ps_mask = ((f0 | f1 | f2) >> 8u) & 63u;
 
-  var o0 = array<u32, 3>(i0, i1, i2);
-  var o1 = array<u32, 3>(i0, i2, i1);
+  var ords: array<vec3<u32>, 6>;
+  ords[0] = vec3<u32>(i0, i1, i2);
   var ord_len: u32 = 1u;
-  if (has_next) {
+  if (cnt_next == 1u) {
     ord_len = 2u;
     if ((f0 & 4u) != 0u) {
-      o0 = array<u32, 3>(i0, i1, i2);
-      o1 = array<u32, 3>(i0, i2, i1);
+      ords[0] = vec3<u32>(i0, i1, i2);
+      ords[1] = vec3<u32>(i0, i2, i1);
     } else if ((f1 & 4u) != 0u) {
-      o0 = array<u32, 3>(i1, i0, i2);
-      o1 = array<u32, 3>(i1, i2, i0);
+      ords[0] = vec3<u32>(i1, i0, i2);
+      ords[1] = vec3<u32>(i1, i2, i0);
     } else {
-      o0 = array<u32, 3>(i2, i0, i1);
-      o1 = array<u32, 3>(i2, i1, i0);
+      ords[0] = vec3<u32>(i2, i0, i1);
+      ords[1] = vec3<u32>(i2, i1, i0);
     }
+  } else if (cnt_next >= 2u) {
+    ord_len = 6u;
+    ords[0] = vec3<u32>(i0, i1, i2);
+    ords[1] = vec3<u32>(i0, i2, i1);
+    ords[2] = vec3<u32>(i1, i0, i2);
+    ords[3] = vec3<u32>(i1, i2, i0);
+    ords[4] = vec3<u32>(i2, i0, i1);
+    ords[5] = vec3<u32>(i2, i1, i0);
   }
 
   var overflow: bool = false;
@@ -981,18 +1015,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var best_i1: u32 = i1;
   var best_i2: u32 = i2;
 
-  // Single loop call prevents DXC 2x inlining of eval_ordering!
+  // Single loop call prevents DXC 6x inlining of eval_ordering!
   for (var oi: u32 = 0u; oi < ord_len; oi = oi + 1u) {
-    let t0 = select(o1[0], o0[0], oi == 0u);
-    let t1 = select(o1[1], o0[1], oi == 0u);
-    let t2 = select(o1[2], o0[2], oi == 0u);
-    let sc = eval_ordering(t0, t1, t2, has_steam, &overflow);
+    let o = ords[oi];
+    let sc = eval_ordering(o.x, o.y, o.z, ps_mask, &overflow);
     if (overflow) { break; }
     if (sc > best_sc) {
       best_sc = sc;
-      best_i0 = t0;
-      best_i1 = t1;
-      best_i2 = t2;
+      best_i0 = o.x;
+      best_i1 = o.y;
+      best_i2 = o.z;
     }
   }
 
@@ -1094,18 +1126,21 @@ export async function probeWebGPU(forceReprobe = false) {
       const [aHi, aLo] = splitDf(10000.0);
       const [bHi, bLo] = splitDf(1.15);
       const [cHi, cLo] = splitDf(1.37);
-      const inpData = new Float32Array([aHi, aLo, bHi, bLo, cHi, cLo, 12345.6789, 1.37]);
+      const f64Tmp = new ArrayBuffer(8);
+      new Float64Array(f64Tmp)[0] = 1.37;
+      const f64AsF32 = new Float32Array(f64Tmp);
+      const inpData = new Float32Array([aHi, aLo, bHi, bLo, cHi, cLo, 12345.6789, 1.37, -1e-9, f64AsF32[0], f64AsF32[1]]);
 
       const inpBuf = device.createBuffer({
         size: inpData.byteLength,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       const outBuf = device.createBuffer({
-        size: 16,
+        size: 24,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
       });
       const readBuf = device.createBuffer({
-        size: 16,
+        size: 24,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
       device.queue.writeBuffer(inpBuf, 0, inpData);
@@ -1123,7 +1158,7 @@ export async function probeWebGPU(forceReprobe = false) {
       pass.setBindGroup(0, bg);
       pass.dispatchWorkgroups(1);
       pass.end();
-      enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, 16);
+      enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, 24);
       device.queue.submit([enc.finish()]);
 
       await readBuf.mapAsync(GPUMapMode.READ);
@@ -1133,7 +1168,7 @@ export async function probeWebGPU(forceReprobe = false) {
       outBuf.destroy();
       readBuf.destroy();
 
-      if (res[0] !== 11500 || res[1] !== 13700 || res[2] !== 1 || res[3] !== 3000) {
+      if (res[0] !== 11500 || res[1] !== 13700 || res[2] !== 1 || res[3] !== 3000 || res[4] !== 1 || res[5] !== 95900) {
         device.destroy();
         return {
           supported: false,
@@ -1242,16 +1277,27 @@ function parsePayloadHeader(arrayBuffer) {
   };
 }
 
+function isBetterTeam(scA, loA, hiA, scB, loB, hiB) {
+  if (scA !== scB) return scA > scB;
+  const a0 = loA & 65535;
+  const b0 = loB & 65535;
+  if (a0 !== b0) return a0 < b0;
+  const a1 = loA >>> 16;
+  const b1 = loB >>> 16;
+  if (a1 !== b1) return a1 < b1;
+  return hiA < hiB;
+}
+
 /**
  * Maintains the exact same per-shard Top-`maxOut` heap + `per_chef_best[n]` reduction
- * as CPU `triple_scan.rs` for shard `i0 in start_i0..end_i0`.
+ * as CPU `triple_scan.rs` for shard `i0 in start_i0..end_i0`, using deterministic total order
+ * `(score DESC, c0 ASC, c1 ASC, c2 ASC)`.
  */
 function createShardReducer(n, maxOut) {
   const heapScores = new Int32Array(maxOut);
   const heapTeamLo = new Uint32Array(maxOut); // c0 | (c1 << 16)
   const heapTeamHi = new Uint16Array(maxOut); // c2
   let heapLen = 0;
-  let minKeep = 0;
   const perChefScore = new Int32Array(n);
   const perChefTeamLo = new Uint32Array(n);
   const perChefTeamHi = new Uint16Array(n);
@@ -1259,9 +1305,15 @@ function createShardReducer(n, maxOut) {
   return {
     push(sc, tLo, tHi, i0, i1, i2) {
       if (sc <= 0) return;
-      if (sc > perChefScore[i0]) { perChefScore[i0] = sc; perChefTeamLo[i0] = tLo; perChefTeamHi[i0] = tHi; }
-      if (sc > perChefScore[i1]) { perChefScore[i1] = sc; perChefTeamLo[i1] = tLo; perChefTeamHi[i1] = tHi; }
-      if (sc > perChefScore[i2]) { perChefScore[i2] = sc; perChefTeamLo[i2] = tLo; perChefTeamHi[i2] = tHi; }
+      if (isBetterTeam(sc, tLo, tHi, perChefScore[i0], perChefTeamLo[i0], perChefTeamHi[i0])) {
+        perChefScore[i0] = sc; perChefTeamLo[i0] = tLo; perChefTeamHi[i0] = tHi;
+      }
+      if (isBetterTeam(sc, tLo, tHi, perChefScore[i1], perChefTeamLo[i1], perChefTeamHi[i1])) {
+        perChefScore[i1] = sc; perChefTeamLo[i1] = tLo; perChefTeamHi[i1] = tHi;
+      }
+      if (isBetterTeam(sc, tLo, tHi, perChefScore[i2], perChefTeamLo[i2], perChefTeamHi[i2])) {
+        perChefScore[i2] = sc; perChefTeamLo[i2] = tLo; perChefTeamHi[i2] = tHi;
+      }
       if (heapLen < maxOut) {
         heapScores[heapLen] = sc;
         heapTeamLo[heapLen] = tLo;
@@ -1269,7 +1321,12 @@ function createShardReducer(n, maxOut) {
         heapLen++;
         if (heapLen === maxOut) {
           const idx = Array.from({ length: maxOut }, (_, k) => k);
-          idx.sort((a, b) => heapScores[b] - heapScores[a]);
+          idx.sort((a, b) => (
+            heapScores[b] - heapScores[a]
+            || (heapTeamLo[a] & 65535) - (heapTeamLo[b] & 65535)
+            || (heapTeamLo[a] >>> 16) - (heapTeamLo[b] >>> 16)
+            || heapTeamHi[a] - heapTeamHi[b]
+          ));
           const ns = new Int32Array(maxOut);
           const nlo = new Uint32Array(maxOut);
           const nhi = new Uint16Array(maxOut);
@@ -1281,20 +1338,18 @@ function createShardReducer(n, maxOut) {
           heapScores.set(ns);
           heapTeamLo.set(nlo);
           heapTeamHi.set(nhi);
-          minKeep = heapScores[maxOut - 1];
         }
-      } else if (sc > minKeep) {
+      } else if (isBetterTeam(sc, tLo, tHi, heapScores[maxOut - 1], heapTeamLo[maxOut - 1], heapTeamHi[maxOut - 1])) {
         let p = maxOut - 1;
         heapScores[p] = sc;
         heapTeamLo[p] = tLo;
         heapTeamHi[p] = tHi;
-        while (p > 0 && heapScores[p] > heapScores[p - 1]) {
+        while (p > 0 && isBetterTeam(heapScores[p], heapTeamLo[p], heapTeamHi[p], heapScores[p - 1], heapTeamLo[p - 1], heapTeamHi[p - 1])) {
           const ts = heapScores[p]; heapScores[p] = heapScores[p - 1]; heapScores[p - 1] = ts;
           const tl = heapTeamLo[p]; heapTeamLo[p] = heapTeamLo[p - 1]; heapTeamLo[p - 1] = tl;
           const th = heapTeamHi[p]; heapTeamHi[p] = heapTeamHi[p - 1]; heapTeamHi[p - 1] = th;
           p--;
         }
-        minKeep = heapScores[maxOut - 1];
       }
     },
     finalizeInto(outArr) {
@@ -1316,7 +1371,12 @@ function createShardReducer(n, maxOut) {
           });
         }
       }
-      tmp.sort((a, b) => b.score - a.score);
+      tmp.sort((a, b) => (
+        b.score - a.score
+        || a.team[0] - b.team[0]
+        || a.team[1] - b.team[1]
+        || a.team[2] - b.team[2]
+      ));
       for (let k = 0; k < tmp.length; k++) outArr.push(tmp[k]);
     },
   };

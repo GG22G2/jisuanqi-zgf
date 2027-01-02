@@ -702,16 +702,53 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
     // rescuing under-screened PerSkill / SameSkill / PerRank / Multi-Green-席丰陨 teams without evicting any original team!
     if (plainCfg.enableFullAuras && underScreenedSet.size > 0) {
       const reserveQuota = isMax ? 40 : isBalanced ? 12 : 4;
+      const pureResQuota = isMax ? 20 : reserveQuota;
       const scanCap = Math.min(screenPool.length, isMax ? 3000 : 500);
       let addedRes = 0;
-      for (let i = 0; i < scanCap && addedRes < reserveQuota; i++) {
+      const resPair = new Map();
+      const recRP = (t) => {
+        const s = t.slice().sort((a, b) => a - b);
+        for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+          resPair.set(pk, (resPair.get(pk) || 0) + 1);
+        }
+      };
+      const isRDiv = (t) => {
+        const s = t.slice().sort((a, b) => a - b);
+        for (const pk of [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`]) {
+          if ((resPair.get(pk) || 0) >= 2) return false;
+        }
+        return true;
+      };
+      for (let i = 0; i < scanCap && addedRes < pureResQuota; i++) {
         const cand = screenPool[i];
         if (!hasUnderScreenedChef(cand.team)) continue;
         const key = usingWasm ? cand.team.slice().sort((a, b) => a - b).join(',') : cand.team.join(',');
         if (deepDone.has(key)) continue;
         deepDone.add(key);
+        recRP(cand.team);
         deepTasks.push({ team: cand.team, rec9: cand.rec9 });
         addedRes++;
+      }
+      if (addedRes < reserveQuota) {
+        for (let i = 0; i < scanCap && addedRes < reserveQuota; i++) {
+          const cand = screenPool[i];
+          if (!hasUnderScreenedChef(cand.team) || !isRDiv(cand.team)) continue;
+          const key = usingWasm ? cand.team.slice().sort((a, b) => a - b).join(',') : cand.team.join(',');
+          if (deepDone.has(key)) continue;
+          deepDone.add(key);
+          recRP(cand.team);
+          deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+          addedRes++;
+        }
+        for (let i = 0; i < scanCap && addedRes < reserveQuota; i++) {
+          const cand = screenPool[i];
+          if (!hasUnderScreenedChef(cand.team)) continue;
+          const key = usingWasm ? cand.team.slice().sort((a, b) => a - b).join(',') : cand.team.join(',');
+          if (deepDone.has(key)) continue;
+          deepDone.add(key);
+          deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+          addedRes++;
+        }
       }
       if (isMax) {
         // Extra +20 diverse reserve slots in max tier from widened screenPool[0..3000]
@@ -732,6 +769,38 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
       }
     }
 
+    // Adaptive Tight-Margin Expansion (max tier): in tight-competition rules, automatically pull
+    // any remaining contenders within 95% of top screened score (up to +80 extra slots, 0 overhead on runaway rules!)
+    if (isMax && plainCfg.enableFullAuras && screenPool.length > 0) {
+      const sThreshold = Math.floor(screenPool[0].grandTotal * 0.95);
+      const adaptCap = 80;
+      const scanCap = Math.min(screenPool.length, 3000);
+      let addedAd = 0;
+      const adPair = new Map();
+      for (let i = 0; i < scanCap && addedAd < adaptCap; i++) {
+        const cand = screenPool[i];
+        if (cand.grandTotal < sThreshold) break;
+        const key = cand.team.slice().sort((a, b) => a - b).join(',');
+        if (deepDone.has(key)) continue;
+        const s = cand.team.slice().sort((a, b) => a - b);
+        const pks = [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`];
+        if (pks.some(pk => (adPair.get(pk) || 0) >= 3)) continue;
+        for (const pk of pks) adPair.set(pk, (adPair.get(pk) || 0) + 1);
+        deepDone.add(key);
+        deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+        addedAd++;
+      }
+      for (let i = 0; i < scanCap && addedAd < adaptCap; i++) {
+        const cand = screenPool[i];
+        if (cand.grandTotal < sThreshold) break;
+        const key = cand.team.slice().sort((a, b) => a - b).join(',');
+        if (deepDone.has(key)) continue;
+        deepDone.add(key);
+        deepTasks.push({ team: cand.team, rec9: cand.rec9 });
+        addedAd++;
+      }
+    }
+
     const deepPctStart = isMax ? 50 : 63;
     const deepPctEnd = isMax ? (plainCfg.enableFullAuras ? 68 : 72) : 99;
     const deepLabel = `阶段 4/${totalStages} · Top-${deepTasks.length} ${isMax ? '极限' : '深度'}精修`;
@@ -749,9 +818,13 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
     let totalDeepPolished = deepTasks.length;
 
     // 6. Stage 5 (max tier only): Champion 1-Chef + 2-Chef Simultaneous Neighbor Refinement!
+    const stage5ExpandedKeys = new Set();
     if (isMax && plainCfg.enableFullAuras && deepResults.length > 0) {
       deepResults.sort((a, b) => b.grandTotal - a.grandTotal);
       const champSeeds8 = deepResults.slice(0, 8).map(r => ({ team: r.team, rec9: r.rec9 }));
+      for (const s of champSeeds8) {
+        stage5ExpandedKeys.add(s.team.slice().sort((a, b) => a - b).join(','));
+      }
       const champSeeds4 = champSeeds8.slice(0, 4);
       emitProgress(69, `阶段 5/${totalStages} · 冠军单/双厨邻域复核`, '围绕 Top-8 冠军穷举未测单厨与双厨同时替换邻域...', true);
       const champPlan1 = await callWorker(workers[0], { type: 'planExpand', seeds: champSeeds8 });
@@ -859,6 +932,36 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
           uAdded++;
         }
       }
+      // Adaptive Tight-Margin Ultra Expansion: pull any remaining deep-polished contenders within 97% of
+      // top deep score (up to +32 extra Ultra slots; 0 extra work when top group leads clearly!)
+      if (deepResults.length > 0) {
+        const uThreshold = Math.floor(deepResults[0].grandTotal * 0.97);
+        const uAdaptCap = plainCfg.enableFullAuras ? 32 : 8;
+        let uAdAdded = 0;
+        const uaPair = new Map();
+        for (let i = 0; i < deepResults.length && uAdAdded < uAdaptCap; i++) {
+          const cand = deepResults[i];
+          if (cand.grandTotal < uThreshold) break;
+          const key = cand.team.slice().sort((a, b) => a - b).join(',');
+          if (ultraSeen.has(key)) continue;
+          const s = cand.team.slice().sort((a, b) => a - b);
+          const pks = [`${s[0]},${s[1]}`, `${s[0]},${s[2]}`, `${s[1]},${s[2]}`];
+          if (pks.some(pk => (uaPair.get(pk) || 0) >= 3)) continue;
+          for (const pk of pks) uaPair.set(pk, (uaPair.get(pk) || 0) + 1);
+          ultraSeen.add(key);
+          ultraTasks.push({ team: cand.team, rec9: cand.rec9 });
+          uAdAdded++;
+        }
+        for (let i = 0; i < deepResults.length && uAdAdded < uAdaptCap; i++) {
+          const cand = deepResults[i];
+          if (cand.grandTotal < uThreshold) break;
+          const key = cand.team.slice().sort((a, b) => a - b).join(',');
+          if (ultraSeen.has(key)) continue;
+          ultraSeen.add(key);
+          ultraTasks.push({ team: cand.team, rec9: cand.rec9 });
+          uAdAdded++;
+        }
+      }
       if (ultraTasks.length > 0) {
         const uPctStart = plainCfg.enableFullAuras ? 82 : 73;
         const uLabel = `阶段 ${totalStages}/${totalStages} · Top-${ultraTasks.length} 终极冲榜精算`;
@@ -868,9 +971,71 @@ export async function solveOptimizedParallel(officialGameData, myGameData, rule,
           `${workerCount} 核 ${activeBackend} 终极精算（厨具原型 + 调料集群 + 14轮ILS + 全组合席丰陨 + 精确280/2-opt）...`,
           true,
         );
-        const ultraRes = await runParallelEval(ultraTasks, false, uPctStart, 99, uLabel, true);
+        const ultraRes = await runParallelEval(ultraTasks, false, uPctStart, 96, uLabel, true);
         if (isCancelled()) return null;
         for (const r of ultraRes) deepResults.push(r);
+      }
+
+      // Stage 6B (Ultra Champion Rebound): if Ultra upset produced any new Top-3 champion that was NOT
+      // expanded in Stage 5, immediately sweep its 1-chef (+ Top-1 2-chef) neighborhood and Ultra-polish top hits!
+      if (plainCfg.enableFullAuras && deepResults.length > 0) {
+        deepResults.sort((a, b) => b.grandTotal - a.grandTotal);
+        const reboundSeeds = [];
+        const seenTop = new Set();
+        for (let i = 0; i < deepResults.length && seenTop.size < 3; i++) {
+          const r = deepResults[i];
+          const key = r.team.slice().sort((a, b) => a - b).join(',');
+          if (seenTop.has(key)) continue;
+          seenTop.add(key);
+          if (!stage5ExpandedKeys.has(key)) {
+            stage5ExpandedKeys.add(key);
+            reboundSeeds.push({ team: r.team, rec9: r.rec9 });
+          }
+        }
+        if (reboundSeeds.length > 0) {
+          emitProgress(96, `阶段 ${totalStages}/${totalStages} · 新冠军邻域回马枪`, `检测到 ${reboundSeeds.length} 组 Ultra 逆袭新冠军，补扫其单/双厨邻域...`, true);
+          const rbPlan1 = await callWorker(workers[0], { type: 'planExpand', seeds: reboundSeeds });
+          if (isCancelled()) return null;
+          const rbPlan2 = await callWorker(workers[0], { type: 'planExpand2', seeds: reboundSeeds.slice(0, 1) });
+          if (isCancelled()) return null;
+          const rbTasks = [...(rbPlan1.tasks || []), ...(rbPlan2.tasks || [])];
+          if (rbTasks.length > 0) {
+            teamsScreened += rbTasks.length;
+            const rbScreen = await runParallelEval(rbTasks, true, 96, 97, `阶段 ${totalStages}/${totalStages} · 新冠军邻域初筛`);
+            if (isCancelled()) return null;
+            rbScreen.sort((a, b) => b.grandTotal - a.grandTotal);
+            const rbDeep = [];
+            for (let i = 0; i < rbScreen.length && rbDeep.length < 16; i++) {
+              const cand = rbScreen[i];
+              const key = cand.team.slice().sort((a, b) => a - b).join(',');
+              if (deepDone.has(key)) continue;
+              deepDone.add(key);
+              rbDeep.push({ team: cand.team, rec9: cand.rec9 });
+            }
+            if (rbDeep.length > 0) {
+              totalDeepPolished += rbDeep.length;
+              const rbDeepRes = await runParallelEval(rbDeep, false, 97, 98, `阶段 ${totalStages}/${totalStages} · 新冠军邻域精修`);
+              if (isCancelled()) return null;
+              for (const r of rbDeepRes) deepResults.push(r);
+              rbDeepRes.sort((a, b) => b.grandTotal - a.grandTotal);
+              const rbUltra = [];
+              const curTopScore = deepResults[0].grandTotal;
+              for (let i = 0; i < rbDeepRes.length && rbUltra.length < 6; i++) {
+                const cand = rbDeepRes[i];
+                const key = cand.team.slice().sort((a, b) => a - b).join(',');
+                if (ultraSeen.has(key)) continue;
+                if (i >= 2 && cand.grandTotal < Math.floor(curTopScore * 0.96)) break;
+                ultraSeen.add(key);
+                rbUltra.push({ team: cand.team, rec9: cand.rec9 });
+              }
+              if (rbUltra.length > 0) {
+                const rbUltraRes = await runParallelEval(rbUltra, false, 98, 99, `阶段 ${totalStages}/${totalStages} · 新冠军邻域终极精算`, true);
+                if (isCancelled()) return null;
+                for (const r of rbUltraRes) deepResults.push(r);
+              }
+            }
+          }
+        }
       }
     }
 

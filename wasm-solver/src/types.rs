@@ -223,6 +223,7 @@ pub struct ChefData {
     pub has_cond_aura: bool,
     pub has_per_rank: bool,
     pub partial_per_rank_tier: u8, // primary tier threshold (4 or 5) for partial_per_rank
+    pub per_skill_mask: u8,        // 6-bit mask of technique axes boosted by this chef's PerSkill auras
 }
 
 #[derive(Clone, Debug)]
@@ -582,6 +583,14 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
         let has_cond_aura = has_per_rank
             || same_skill_len > 0
             || per_skill_len > 0;
+        let mut per_skill_mask: u8 = 0;
+        if per_skill_len > 0 {
+            let ps_s = per_skill_start as usize;
+            let ps_e = ps_s + per_skill_len as usize;
+            for op in &aura_ops[ps_s..ps_e] {
+                per_skill_mask |= 1u8 << (op.cond_val.min(5));
+            }
+        }
 
         chefs.push(ChefData {
             tech: ctech,
@@ -614,6 +623,7 @@ pub fn parse_context(bytes: &[u8]) -> Result<SolverState, i32> {
             has_cond_aura,
             has_per_rank,
             partial_per_rank_tier,
+            per_skill_mask,
         });
     }
 

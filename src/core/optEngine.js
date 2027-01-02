@@ -1222,9 +1222,61 @@ export class OptimizedGodInference {
       }
       return false;
     };
-    const ownChefs = myGameData.chefs
-      .filter(c => mustChefs.indexOf(c.name) !== -1 || c.rarity >= chefMinRarity || hasSpecialScoringSkill(c))
-      .sort((a, b) => a.chefId - b.chefId);
+    const isMaxDepth = cfg.searchDepth === 'max';
+    const rawRecipes = myGameData.recipes;
+    buildRecipeTags(rawRecipes);
+
+    const materials = getMaterialCount(rule.materialCount);
+    const calculator = new Calculator(globalAddition.useall, rule.recipeReward, rule.sexReward);
+    const maxEquipLimit = globalAddition.maxequiplimit;
+
+    const ownChefs = [];
+    const leftover4Star = [];
+    for (let i = 0; i < myGameData.chefs.length; i++) {
+      const c = myGameData.chefs[i];
+      if (mustChefs.indexOf(c.name) !== -1 || c.rarity >= chefMinRarity || hasSpecialScoringSkill(c)) {
+        ownChefs.push(c);
+      } else if (isMaxDepth && chefMinRarity >= 5 && c.rarity === 4) {
+        leftover4Star.push(c);
+      }
+    }
+
+    // In max tier: rescue Top-15 rule-specialized 4★ solo-DPS carries so niche high-multiplier rules never miss a 4★ carry!
+    if (leftover4Star.length > 0) {
+      const cookableR = [];
+      for (let i = 0; i < rawRecipes.length; i++) {
+        const r = rawRecipes[i];
+        const baseCap = r.limit + maxEquipLimit[r.rarity];
+        const limit = IngredientLimit.cookingQuantity(r.materials, baseCap, materials);
+        if (limit > 0) cookableR.push({ calR: new CalRecipe(r, limit), limit });
+      }
+      if (cookableR.length >= 3) {
+        const scored4 = [];
+        for (let i = 0; i < leftover4Star.length; i++) {
+          const orig = leftover4Star[i];
+          const tmp = { ...orig };
+          tmp.skillEffect = buildChefSkillEffect(officialGameData, tmp, !enableEquip);
+          modifyChefValue([tmp], globalAddition);
+          let t0 = 0, t1 = 0, t2 = 0;
+          for (let j = 0; j < cookableR.length; j++) {
+            const { calR, limit } = cookableR[j];
+            const sp = calSinglePriceEnhanced(calculator, tmp, calR);
+            if (sp <= 0) continue;
+            const v = sp * limit;
+            if (v > t0) { t2 = t1; t1 = t0; t0 = v; }
+            else if (v > t1) { t2 = t1; t1 = v; }
+            else if (v > t2) { t2 = v; }
+          }
+          const sum3 = t0 + t1 + t2;
+          if (sum3 > 0) scored4.push({ orig, sum3 });
+        }
+        scored4.sort((a, b) => b.sum3 - a.sum3 || a.orig.chefId - b.orig.chefId);
+        for (let i = 0; i < Math.min(15, scored4.length); i++) {
+          ownChefs.push(scored4[i].orig);
+        }
+      }
+    }
+    ownChefs.sort((a, b) => a.chefId - b.chefId);
 
     // Build both archive-equipped SkillEffect (for Stage 0 / baseline compatibility) and naked SkillEffect (for free 3* equip opt)
     const nakedSkillEffects = [];
@@ -1234,13 +1286,6 @@ export class OptimizedGodInference {
       c.skillEffect = buildChefSkillEffect(officialGameData, c, !enableEquip);
     }
     modifyChefValue(ownChefs, globalAddition);
-
-    const rawRecipes = myGameData.recipes;
-    buildRecipeTags(rawRecipes);
-
-    const materials = getMaterialCount(rule.materialCount);
-    const calculator = new Calculator(globalAddition.useall, rule.recipeReward, rule.sexReward);
-    const maxEquipLimit = globalAddition.maxequiplimit;
 
     const C = ownChefs.length;
     const chefCountDep = new Uint8Array(C);
@@ -2422,7 +2467,12 @@ export class OptimizedGodInference {
   mergeExhaustiveScanSeeds(scanResults, baseBest, testedTeams, maxKeep = 1800) {
     if (!scanResults || scanResults.length === 0) return [];
     const baseRecArr = Array.from(baseBest.recipes);
-    scanResults.sort((a, b) => b.score - a.score);
+    scanResults.sort((a, b) => (
+      b.score - a.score
+      || a.team[0] - b.team[0]
+      || a.team[1] - b.team[1]
+      || a.team[2] - b.team[2]
+    ));
     const tasks = [];
     const pairCounts = new Map();
     const recordPairs = (team) => {
@@ -2469,7 +2519,12 @@ export class OptimizedGodInference {
   mergeWideRescueSeeds(wideResults, baseBest, testedTeams, maxExtra = 2000) {
     if (!wideResults || wideResults.length === 0 || maxExtra <= 0) return [];
     const baseRecArr = Array.from(baseBest.recipes);
-    wideResults.sort((a, b) => b.score - a.score);
+    wideResults.sort((a, b) => (
+      b.score - a.score
+      || a.team[0] - b.team[0]
+      || a.team[1] - b.team[1]
+      || a.team[2] - b.team[2]
+    ));
     const tasks = [];
     const pairCounts = new Map();
     const recordPairs = (team) => {

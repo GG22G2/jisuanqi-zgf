@@ -4,6 +4,19 @@ use crate::types::{SkillEffect, SolverState};
 
 const TOP_R: usize = 64;
 
+#[inline(always)]
+fn cand_better(a: (i32, usize, usize, usize), b: (i32, usize, usize, usize)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && (a.1, a.2, a.3) < (b.1, b.2, b.3))
+}
+
+#[inline(always)]
+fn cand_cmp(a: &(i32, usize, usize, usize), b: &(i32, usize, usize, usize)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0)
+        .then_with(|| a.1.cmp(&b.1))
+        .then_with(|| a.2.cmp(&b.2))
+        .then_with(|| a.3.cmp(&b.3))
+}
+
 #[derive(Copy, Clone)]
 pub struct TopRecEntry {
     pub r: usize,
@@ -52,7 +65,7 @@ fn top6_for_chef(
     x_bon: i32,
     mat_red: &[i8; 47],
     any_red: bool,
-    steam_boost: bool,
+    per_skill_mask: u8,
     out: &mut [(u8, i32, i32); 6],
 ) -> usize {
     let ch = &state.chefs[c];
@@ -82,7 +95,7 @@ fn top6_for_chef(
         if sp0 <= 0 {
             continue;
         }
-        let sp = if steam_boost && (tr.skill_mask & 32) != 0 {
+        let sp = if per_skill_mask != 0 && (tr.skill_mask & per_skill_mask) != 0 {
             sp0 + (sp0 >> 3)
         } else {
             sp0
@@ -334,7 +347,7 @@ fn build_scan_cache_ch1(state: &SolverState, chef_list: &[usize]) -> Option<Scan
             x_hint_bon[i],
             &ch.self_mat_red,
             any_self_red,
-            false,
+            0u8,
             &mut solo_top6[i],
         );
         solo_se.push(se);
@@ -494,9 +507,8 @@ pub fn scan_triples_range(
         total
     }
 
-    // Track top `max_out` globally in this shard using a simple min-threshold Vec
+    // Track top `max_out` globally in this shard using a deterministic total-order Vec
     let mut best_heap: Vec<(i32, usize, usize, usize)> = Vec::with_capacity(max_out + 64);
-    let mut min_keep = 0i32;
 
     // Also track best triplet per anchor chef i0..n for diversity guarantee!
     let mut per_chef_best: Vec<(i32, usize, usize, usize)> = vec![(0, 0, 0, 0); n];
@@ -505,30 +517,29 @@ pub fn scan_triples_range(
         if sc <= 0 {
             return;
         }
-        if sc > per_chef_best[i0].0 {
-            per_chef_best[i0] = (sc, t0, t1, t2);
+        let cand = (sc, t0, t1, t2);
+        if cand_better(cand, per_chef_best[i0]) {
+            per_chef_best[i0] = cand;
         }
-        if sc > per_chef_best[i1].0 {
-            per_chef_best[i1] = (sc, t0, t1, t2);
+        if cand_better(cand, per_chef_best[i1]) {
+            per_chef_best[i1] = cand;
         }
-        if sc > per_chef_best[i2].0 {
-            per_chef_best[i2] = (sc, t0, t1, t2);
+        if cand_better(cand, per_chef_best[i2]) {
+            per_chef_best[i2] = cand;
         }
         if best_heap.len() < max_out {
-            best_heap.push((sc, t0, t1, t2));
+            best_heap.push(cand);
             if best_heap.len() == max_out {
-                best_heap.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                min_keep = best_heap[max_out - 1].0;
+                best_heap.sort_unstable_by(cand_cmp);
             }
-        } else if sc > min_keep {
+        } else if cand_better(cand, best_heap[max_out - 1]) {
             // Insert into sorted descending top list
-            best_heap[max_out - 1] = (sc, t0, t1, t2);
+            best_heap[max_out - 1] = cand;
             let mut p = max_out - 1;
-            while p > 0 && best_heap[p].0 > best_heap[p - 1].0 {
+            while p > 0 && cand_better(best_heap[p], best_heap[p - 1]) {
                 best_heap.swap(p, p - 1);
                 p -= 1;
             }
-            min_keep = best_heap[max_out - 1].0;
         }
     };
 
@@ -544,7 +555,8 @@ pub fn scan_triples_range(
             let out1 = has_outgoing[i1];
             let pair_has_out = out0 || out1;
             let pair_has_next = ch0.next_len > 0 || ch1.next_len > 0;
-            let pair_has_steam = ch0.per_skill_len > 0 || ch1.per_skill_len > 0;
+            let pair_ps_mask = ch0.per_skill_mask | ch1.per_skill_mask;
+            let pair_has_ps = pair_ps_mask != 0;
 
             // Precompute pair-only coupled state (for c0 & c1 when c2 has NO outgoing aura!)
             let mut pair_ses = [solo_se[i0], solo_se[i1]];
@@ -598,7 +610,7 @@ pub fn scan_triples_range(
                             let e = s + sc.same_skill_len as usize;
                             for op in &state.aura_ops[s..e] { se.apply_op(op, bc.tag_mask, 1); }
                         }
-                        if pair_has_steam && sc.per_skill_len > 0 {
+                        if pair_has_ps && sc.per_skill_len > 0 {
                             let s = sc.per_skill_start as usize;
                             let e = s + sc.per_skill_len as usize;
                             for op in &state.aura_ops[s..e] { se.apply_op(op, bc.tag_mask, 5); }
@@ -622,7 +634,7 @@ pub fn scan_triples_range(
                         x_hint_bon[idx_i],
                         &cmr,
                         pair_any_red,
-                        pair_has_steam,
+                        pair_ps_mask,
                         &mut pair_top6[slot],
                     );
                 }
@@ -633,7 +645,8 @@ pub fn scan_triples_range(
                 let ch2 = &state.chefs[c2];
                 let out2 = has_outgoing[i2];
                 let has_next = pair_has_next || ch2.next_len > 0;
-                let has_steam = pair_has_steam || ch2.per_skill_len > 0;
+                let ps_mask = pair_ps_mask | ch2.per_skill_mask;
+                let has_ps = ps_mask != 0;
 
                 // Fast path 1: NO outgoing auras on any of the 3 chefs! (~0.25us!)
                 if !pair_has_out && !out2 {
@@ -672,7 +685,7 @@ pub fn scan_triples_range(
                             let e = s + sc.same_skill_len as usize;
                             for op in &state.aura_ops[s..e] { se2.apply_op(op, ch2.tag_mask, 1); }
                         }
-                        if has_steam && sc.per_skill_len > 0 {
+                        if has_ps && sc.per_skill_len > 0 {
                             let s = sc.per_skill_start as usize;
                             let e = s + sc.per_skill_len as usize;
                             for op in &state.aura_ops[s..e] { se2.apply_op(op, ch2.tag_mask, 5); }
@@ -701,7 +714,7 @@ pub fn scan_triples_range(
                         x_hint_bon[i2],
                         &cmr[2],
                         any_red,
-                        has_steam,
+                        ps_mask,
                         &mut t6_2,
                     );
                     let top6 = [pair_top6[0], pair_top6[1], t6_2];
@@ -714,11 +727,14 @@ pub fn scan_triples_range(
                 }
 
                 // General path: all 3 chefs interact (or Next aura present -> test optimal seatings!)
-                let mut orders = [([c0, c1, c2], [i0, i1, i2]); 2];
-                let ord_len = if !has_next {
+                // If >= 2 chefs have Next auras, test ALL 6 permutations; if 1 has Next, test the 2 optimal seatings!
+                let cnt_next = (ch0.next_len > 0) as u8
+                    + (ch1.next_len > 0) as u8
+                    + (ch2.next_len > 0) as u8;
+                let mut orders = [([c0, c1, c2], [i0, i1, i2]); 6];
+                let ord_len = if cnt_next == 0 {
                     1
-                } else {
-                    // Place a Next-aura chef in slot 0 and test both teammates in slot 1!
+                } else if cnt_next == 1 {
                     if ch0.next_len > 0 {
                         orders[0] = ([c0, c1, c2], [i0, i1, i2]);
                         orders[1] = ([c0, c2, c1], [i0, i2, i1]);
@@ -730,13 +746,30 @@ pub fn scan_triples_range(
                         orders[1] = ([c2, c1, c0], [i2, i1, i0]);
                     }
                     2
+                } else {
+                    orders[0] = ([c0, c1, c2], [i0, i1, i2]);
+                    orders[1] = ([c0, c2, c1], [i0, i2, i1]);
+                    orders[2] = ([c1, c0, c2], [i1, i0, i2]);
+                    orders[3] = ([c1, c2, c0], [i1, i2, i0]);
+                    orders[4] = ([c2, c0, c1], [i2, i0, i1]);
+                    orders[5] = ([c2, c1, c0], [i2, i1, i0]);
+                    6
                 };
+
+                let mut ps_cnt = [0i32; 6];
+                if has_ps {
+                    for a in 0..6 {
+                        if (ps_mask & (1u8 << a)) != 0 {
+                            ps_cnt[a] = 5;
+                        }
+                    }
+                }
 
                 let mut best_ord_sc = 0i32;
                 let mut best_ord_team = [c0, c1, c2];
                 for oi in 0..ord_len {
                     let (tm, idxs) = orders[oi];
-                    let mut ses = build_coupled_ses(state, tm, [[3; 6]; 3], [1, 1, 1], if has_steam { [5; 6] } else { [0; 6] });
+                    let mut ses = build_coupled_ses(state, tm, [[3; 6]; 3], [1, 1, 1], ps_cnt);
                     if enable_equip {
                         for k in 0..3 {
                             let eqi = best_eq_idx[idxs[k]];
@@ -782,7 +815,7 @@ pub fn scan_triples_range(
                             xb[k],
                             &cmr[k],
                             any_red,
-                            has_steam,
+                            ps_mask,
                             &mut top6[k],
                         );
                     }
@@ -803,7 +836,7 @@ pub fn scan_triples_range(
             best_heap.push((sc, t0, t1, t2));
         }
     }
-    best_heap.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    best_heap.sort_unstable_by(cand_cmp);
     best_heap
 }
 
@@ -820,7 +853,7 @@ fn top8_for_chef(
     x_bon: i32,
     mat_red: &[i8; 47],
     any_red: bool,
-    steam_boost: bool,
+    per_skill_mask: u8,
     out: &mut [(u8, i32, i32); 8],
 ) -> usize {
     let ch = &state.chefs[c];
@@ -850,7 +883,7 @@ fn top8_for_chef(
         if sp0 <= 0 {
             continue;
         }
-        let sp = if steam_boost && (tr.skill_mask & 32) != 0 {
+        let sp = if per_skill_mask != 0 && (tr.skill_mask & per_skill_mask) != 0 {
             sp0 + (sp0 >> 3) + (sp0 >> 5)
         } else {
             sp0
@@ -1158,7 +1191,7 @@ fn build_scan_cache_ch2(state: &SolverState, chef_list: &[usize]) -> Option<Scan
         let any_self_red = ch.self_mat_red.iter().any(|&v| v > 0);
         solo_len[i] = top8_for_chef(
             state, &top_recs, kr, c, &se, disk_lv[i], x_hint_bon[i],
-            &ch.self_mat_red, any_self_red, false, &mut solo_top8[i],
+            &ch.self_mat_red, any_self_red, 0u8, &mut solo_top8[i],
         );
         solo_se.push(se);
     }
@@ -1314,30 +1347,28 @@ pub fn scan_triples_wide_range(
     }
 
     let mut best_heap: Vec<(i32, usize, usize, usize)> = Vec::with_capacity(max_out + 64);
-    let mut min_keep = 0i32;
     let mut per_chef_best: Vec<(i32, usize, usize, usize)> = vec![(0, 0, 0, 0); n];
 
     let mut push_cand = |sc: i32, t0: usize, t1: usize, t2: usize, i0: usize, i1: usize, i2: usize| {
         if sc <= 0 {
             return;
         }
-        if sc > per_chef_best[i0].0 { per_chef_best[i0] = (sc, t0, t1, t2); }
-        if sc > per_chef_best[i1].0 { per_chef_best[i1] = (sc, t0, t1, t2); }
-        if sc > per_chef_best[i2].0 { per_chef_best[i2] = (sc, t0, t1, t2); }
+        let cand = (sc, t0, t1, t2);
+        if cand_better(cand, per_chef_best[i0]) { per_chef_best[i0] = cand; }
+        if cand_better(cand, per_chef_best[i1]) { per_chef_best[i1] = cand; }
+        if cand_better(cand, per_chef_best[i2]) { per_chef_best[i2] = cand; }
         if best_heap.len() < max_out {
-            best_heap.push((sc, t0, t1, t2));
+            best_heap.push(cand);
             if best_heap.len() == max_out {
-                best_heap.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                min_keep = best_heap[max_out - 1].0;
+                best_heap.sort_unstable_by(cand_cmp);
             }
-        } else if sc > min_keep {
-            best_heap[max_out - 1] = (sc, t0, t1, t2);
+        } else if cand_better(cand, best_heap[max_out - 1]) {
+            best_heap[max_out - 1] = cand;
             let mut p = max_out - 1;
-            while p > 0 && best_heap[p].0 > best_heap[p - 1].0 {
+            while p > 0 && cand_better(best_heap[p], best_heap[p - 1]) {
                 best_heap.swap(p, p - 1);
                 p -= 1;
             }
-            min_keep = best_heap[max_out - 1].0;
         }
     };
 
@@ -1352,7 +1383,8 @@ pub fn scan_triples_wide_range(
             let out1 = has_outgoing[i1];
             let pair_has_out = out0 || out1;
             let pair_has_next = ch0.next_len > 0 || ch1.next_len > 0;
-            let pair_has_steam = ch0.per_skill_len > 0 || ch1.per_skill_len > 0;
+            let pair_ps_mask = ch0.per_skill_mask | ch1.per_skill_mask;
+            let pair_has_ps = pair_ps_mask != 0;
 
             let mut pair_ses = [solo_se[i0], solo_se[i1]];
             let mut pair_top8 = [solo_top8[i0], solo_top8[i1]];
@@ -1399,7 +1431,7 @@ pub fn scan_triples_wide_range(
                             let e = s + sc.same_skill_len as usize;
                             for op in &state.aura_ops[s..e] { se.apply_op(op, bc.tag_mask, 1); }
                         }
-                        if pair_has_steam && sc.per_skill_len > 0 {
+                        if pair_has_ps && sc.per_skill_len > 0 {
                             let s = sc.per_skill_start as usize;
                             let e = s + sc.per_skill_len as usize;
                             for op in &state.aura_ops[s..e] { se.apply_op(op, bc.tag_mask, 6); }
@@ -1415,7 +1447,7 @@ pub fn scan_triples_wide_range(
                     let idx_i = if slot == 0 { i0 } else { i1 };
                     pair_lens[slot] = top8_for_chef(
                         state, &top_recs, kr, ci, &se, disk_lv[idx_i], x_hint_bon[idx_i],
-                        &cmr, pair_any_red, pair_has_steam, &mut pair_top8[slot],
+                        &cmr, pair_any_red, pair_ps_mask, &mut pair_top8[slot],
                     );
                 }
             }
@@ -1425,7 +1457,8 @@ pub fn scan_triples_wide_range(
                 let ch2 = &state.chefs[c2];
                 let out2 = has_outgoing[i2];
                 let has_next = pair_has_next || ch2.next_len > 0;
-                let has_steam = pair_has_steam || ch2.per_skill_len > 0;
+                let ps_mask = pair_ps_mask | ch2.per_skill_mask;
+                let has_ps = ps_mask != 0;
 
                 if !pair_has_out && !out2 {
                     let any_red = ch0.has_mat_red || ch1.has_mat_red || ch2.has_mat_red;
@@ -1461,7 +1494,7 @@ pub fn scan_triples_wide_range(
                             let e = s + sc.same_skill_len as usize;
                             for op in &state.aura_ops[s..e] { se2.apply_op(op, ch2.tag_mask, 1); }
                         }
-                        if has_steam && sc.per_skill_len > 0 {
+                        if has_ps && sc.per_skill_len > 0 {
                             let s = sc.per_skill_start as usize;
                             let e = s + sc.per_skill_len as usize;
                             for op in &state.aura_ops[s..e] { se2.apply_op(op, ch2.tag_mask, 6); }
@@ -1482,7 +1515,7 @@ pub fn scan_triples_wide_range(
                     let mut t8_2 = [(0u8, 0i32, 0i32); 8];
                     let len2 = top8_for_chef(
                         state, &top_recs, kr, c2, &se2, disk_lv[i2], x_hint_bon[i2],
-                        &cmr[2], any_red, has_steam, &mut t8_2,
+                        &cmr[2], any_red, ps_mask, &mut t8_2,
                     );
                     let top8 = [pair_top8[0], pair_top8[1], t8_2];
                     let lens = [pair_lens[0], pair_lens[1], len2];
@@ -1493,10 +1526,13 @@ pub fn scan_triples_wide_range(
                     continue;
                 }
 
-                let mut orders = [([c0, c1, c2], [i0, i1, i2]); 2];
-                let ord_len = if !has_next {
+                let cnt_next = (ch0.next_len > 0) as u8
+                    + (ch1.next_len > 0) as u8
+                    + (ch2.next_len > 0) as u8;
+                let mut orders = [([c0, c1, c2], [i0, i1, i2]); 6];
+                let ord_len = if cnt_next == 0 {
                     1
-                } else {
+                } else if cnt_next == 1 {
                     if ch0.next_len > 0 {
                         orders[0] = ([c0, c1, c2], [i0, i1, i2]);
                         orders[1] = ([c0, c2, c1], [i0, i2, i1]);
@@ -1508,13 +1544,30 @@ pub fn scan_triples_wide_range(
                         orders[1] = ([c2, c1, c0], [i2, i1, i0]);
                     }
                     2
+                } else {
+                    orders[0] = ([c0, c1, c2], [i0, i1, i2]);
+                    orders[1] = ([c0, c2, c1], [i0, i2, i1]);
+                    orders[2] = ([c1, c0, c2], [i1, i0, i2]);
+                    orders[3] = ([c1, c2, c0], [i1, i2, i0]);
+                    orders[4] = ([c2, c0, c1], [i2, i0, i1]);
+                    orders[5] = ([c2, c1, c0], [i2, i1, i0]);
+                    6
                 };
+
+                let mut ps_cnt = [0i32; 6];
+                if has_ps {
+                    for a in 0..6 {
+                        if (ps_mask & (1u8 << a)) != 0 {
+                            ps_cnt[a] = 6;
+                        }
+                    }
+                }
 
                 let mut best_ord_sc = 0i32;
                 let mut best_ord_team = [c0, c1, c2];
                 for oi in 0..ord_len {
                     let (tm, idxs) = orders[oi];
-                    let mut ses = build_coupled_ses(state, tm, [[3; 6]; 3], [1, 1, 1], if has_steam { [6; 6] } else { [0; 6] });
+                    let mut ses = build_coupled_ses(state, tm, [[3; 6]; 3], [1, 1, 1], ps_cnt);
                     if enable_equip {
                         for k in 0..3 {
                             let eqi = best_eq_idx[idxs[k]];
@@ -1552,7 +1605,7 @@ pub fn scan_triples_wide_range(
                     for k in 0..3 {
                         lens[k] = top8_for_chef(
                             state, &top_recs, kr, tm[k], &ses[k], disk_lv[idxs[k]], xb[k],
-                            &cmr[k], any_red, has_steam, &mut top8[k],
+                            &cmr[k], any_red, ps_mask, &mut top8[k],
                         );
                     }
                     let sc = greedy_score_3x8(&top_recs, mats, &top8, lens, &ses, xb, &cmr, any_red);
@@ -1571,7 +1624,7 @@ pub fn scan_triples_wide_range(
             best_heap.push((sc, t0, t1, t2));
         }
     }
-    best_heap.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    best_heap.sort_unstable_by(cand_cmp);
     best_heap
 }
 
@@ -1759,7 +1812,8 @@ pub fn export_scan_gpu_payload(
         let cflags: u32 = (if has_outgoing[i] { 1 } else { 0 })
             | (if ch.has_mat_red { 2 } else { 0 })
             | (if ch.next_len > 0 { 4 } else { 0 })
-            | (if ch.per_skill_len > 0 { 8 } else { 0 });
+            | (if ch.per_skill_len > 0 { 8 } else { 0 })
+            | ((ch.per_skill_mask as u32) << 8);
         push_u32(&mut out, cflags);
         push_u32(&mut out, solo_len[i] as u32);
         push_u32(&mut out, ch.partial_start);
